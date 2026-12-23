@@ -412,7 +412,7 @@ impl AggAccumulator {
             if is_new {
                 self.group_hashes.push(h);
                 for (ks, kv) in self.group_keys.iter_mut().zip(key_vecs.iter()) {
-                    ks.push_from_vector(kv, row);
+                    ks.push_from_vector(kv, row)?;
                 }
                 self.group_states
                     .push(aggs.iter().map(AggState::init).collect());
@@ -492,7 +492,7 @@ fn merge_and_emit_aggs(
                 if is_new {
                     merged_hashes.push(h);
                     for (mk, wk) in merged_keys.iter_mut().zip(w.group_keys.iter()) {
-                        mk.push_from_store(wk, local_row);
+                        mk.push_from_store(wk, local_row)?;
                     }
                     merged_states.push(states);
                 } else {
@@ -1256,10 +1256,14 @@ pub fn update_global_states(
                 {
                     let mut local = 0_i128;
                     for &v in vals.iter().take(len) {
-                        local += v;
+                        local = local.checked_add(v).ok_or_else(|| {
+                            EngineError::ExecutionError("SUM decimal128 overflow".to_string())
+                        })?;
                     }
                     if len > 0 {
-                        *sum += local;
+                        *sum = sum.checked_add(local).ok_or_else(|| {
+                            EngineError::ExecutionError("SUM decimal128 overflow".to_string())
+                        })?;
                         *has_val = true;
                     }
                     continue;
@@ -1275,10 +1279,14 @@ pub fn update_global_states(
                 {
                     let mut local = 0_i128;
                     for &v in vals.iter().take(len) {
-                        local += i128::from(v);
+                        local = local.checked_add(i128::from(v)).ok_or_else(|| {
+                            EngineError::ExecutionError("SUM decimal128 overflow".to_string())
+                        })?;
                     }
                     if len > 0 {
-                        *sum += local;
+                        *sum = sum.checked_add(local).ok_or_else(|| {
+                            EngineError::ExecutionError("SUM decimal128 overflow".to_string())
+                        })?;
                         *has_val = true;
                     }
                     continue;

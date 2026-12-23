@@ -109,7 +109,12 @@ pub fn evaluate_min_max(
                     }
                 }
                 TableFilterOp::NotEq => {
-                    if min_cmp == Equal && max_cmp == Equal && no_null {
+                    // Parquet Float/Double statistics exclude NaN, so `min == max == val`
+                    // cannot prove no row satisfies `col != val` (`NaN != val` is true).
+                    let is_float = matches!(filter.value, ScalarValue::Float64(_))
+                        || matches!(min_v, ScalarValue::Float64(_))
+                        || matches!(max_v, ScalarValue::Float64(_));
+                    if !is_float && min_cmp == Equal && max_cmp == Equal && no_null {
                         RowGroupPruningDecision::AllSkip
                     } else if (min_cmp == Greater || max_cmp == Less) && no_null {
                         RowGroupPruningDecision::AllPass

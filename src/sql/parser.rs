@@ -475,10 +475,11 @@ impl Parser {
                 };
 
                 if self.match_keyword(Keyword::Between) {
-                    // Parse `low` with min_bp = 40 so `AND` delimiter is NOT swallowed!
-                    let low = self.parse_expr(40)?;
+                    // Parse bounds with min_bp = 41 so `AND` and sibling comparison ops (=, <, ...)
+                    // are NOT swallowed into `low` or `high`.
+                    let low = self.parse_expr(41)?;
                     self.expect_keyword(Keyword::And)?;
-                    let high = self.parse_expr(40)?;
+                    let high = self.parse_expr(41)?;
                     lhs = Expr::Between {
                         expr: Box::new(lhs),
                         low: Box::new(low),
@@ -507,7 +508,7 @@ impl Parser {
                     continue;
                 }
                 if self.match_keyword(Keyword::Like) {
-                    let pattern = self.parse_expr(40)?;
+                    let pattern = self.parse_expr(41)?;
                     lhs = Expr::Like {
                         expr: Box::new(lhs),
                         pattern: Box::new(pattern),
@@ -575,6 +576,12 @@ impl Parser {
             }
             TokenKind::Minus => {
                 self.advance();
+                if let TokenKind::Integer(s) = &self.peek().kind
+                    && s == "9223372036854775808"
+                {
+                    let _ = self.advance();
+                    return Ok(Expr::IntegerLit("-9223372036854775808".to_string()));
+                }
                 let expr = self.parse_expr(70)?;
                 Ok(Expr::UnaryOp {
                     op: UnaryOp::Neg,
@@ -602,6 +609,10 @@ impl Parser {
             TokenKind::Decimal(s) => {
                 self.advance();
                 Ok(Expr::DecimalLit(s))
+            }
+            TokenKind::Float(s) => {
+                self.advance();
+                Ok(Expr::FloatLit(s))
             }
             TokenKind::StringLit(s) => {
                 self.advance();
@@ -779,17 +790,44 @@ impl Parser {
             TokenKind::Keyword(Keyword::Varchar | Keyword::Text) => Ok(LogicalType::Utf8),
             TokenKind::Keyword(Keyword::Decimal | Keyword::Numeric) => {
                 if self.match_kind(&TokenKind::LParen) {
-                    let p = self.parse_usize_lit()?.clamp(1, 18) as u8;
-                    let s = if self.match_kind(&TokenKind::Comma) {
-                        self.parse_usize_lit()?.clamp(0, usize::from(p)) as u8
+                    let p_span = self.peek().span;
+                    let p_val = self.parse_usize_lit()?;
+                    let s_span = self.peek().span;
+                    let s_val = if self.match_kind(&TokenKind::Comma) {
+                        self.parse_usize_lit()?
                     } else {
                         0
                     };
                     self.expect_kind(&TokenKind::RParen)?;
-                    Ok(LogicalType::Decimal64 {
-                        precision: p,
-                        scale: s,
-                    })
+                    if p_val == 0 || p_val > 38 {
+                        return Err(EngineError::ParseError {
+                            message: format!(
+                                "DECIMAL precision {p_val} out of range (expected 1..=38)"
+                            ),
+                            span: p_span,
+                        });
+                    }
+                    if s_val > p_val {
+                        return Err(EngineError::ParseError {
+                            message: format!(
+                                "DECIMAL scale {s_val} cannot exceed precision {p_val}"
+                            ),
+                            span: s_span,
+                        });
+                    }
+                    let p = p_val as u8;
+                    let s = s_val as u8;
+                    if p <= 18 {
+                        Ok(LogicalType::Decimal64 {
+                            precision: p,
+                            scale: s,
+                        })
+                    } else {
+                        Ok(LogicalType::Decimal128 {
+                            precision: p,
+                            scale: s,
+                        })
+                    }
                 } else {
                     Ok(LogicalType::Decimal64 {
                         precision: 18,

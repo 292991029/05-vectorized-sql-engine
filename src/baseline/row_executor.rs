@@ -292,6 +292,14 @@ pub fn eval_row_expr(expr: &BoundExpr, row: &[ScalarValue]) -> Result<ScalarValu
             data_type,
         } => {
             let l = eval_row_expr(left, row)?;
+            // Short-circuit 3VL boolean ops so guarded predicates (e.g. `x != 0 AND 10 / x > 1`)
+            // match vectorized filter evaluation order safely.
+            if *op == crate::sql::ast::BinaryOp::And && matches!(l, ScalarValue::Boolean(false)) {
+                return Ok(ScalarValue::Boolean(false));
+            }
+            if *op == crate::sql::ast::BinaryOp::Or && matches!(l, ScalarValue::Boolean(true)) {
+                return Ok(ScalarValue::Boolean(true));
+            }
             let r = eval_row_expr(right, row)?;
             eval_binary_scalar(&l, *op, &r, data_type)
         }
@@ -304,6 +312,9 @@ pub fn eval_row_expr(expr: &BoundExpr, row: &[ScalarValue]) -> Result<ScalarValu
             list,
             negated,
         } => {
+            if list.is_empty() {
+                return Ok(ScalarValue::Boolean(*negated));
+            }
             let lhs = eval_row_expr(expr, row)?;
             if lhs.is_null() {
                 return Ok(ScalarValue::Null);
@@ -333,7 +344,11 @@ pub fn eval_row_expr(expr: &BoundExpr, row: &[ScalarValue]) -> Result<ScalarValu
                 Ok(ScalarValue::Boolean(if *negated { !m } else { m }))
             }
             (ScalarValue::Null, _) | (_, ScalarValue::Null) => Ok(ScalarValue::Null),
-            _ => Ok(ScalarValue::Null),
+            (a, b) => Err(EngineError::TypeError(format!(
+                "LIKE requires VARCHAR operands, got {} and {}",
+                a.logical_type(),
+                b.logical_type()
+            ))),
         },
         BoundExpr::Cast { expr, target_type } => eval_row_expr(expr, row)?.cast_to(target_type),
         BoundExpr::Case {
@@ -543,7 +558,12 @@ impl RowOperator for RowAggregate {
                     let mut keys = Vec::with_capacity(self.group_by.len());
                     let mut h = 0_u64;
                     for (i, ge) in self.group_by.iter().enumerate() {
-                        let v = eval_row_expr(ge, &row)?;
+                        let raw = eval_row_expr(ge, &row)?;
+                        let v = match raw {
+                            ScalarValue::Float64(x) if x == 0.0 => ScalarValue::Float64(0.0),
+                            ScalarValue::Float64(x) if x.is_nan() => ScalarValue::Float64(f64::NAN),
+                            other => other,
+                        };
                         let vh = hash_scalar(&v);
                         h = if i == 0 {
                             vh

@@ -90,6 +90,24 @@ class LabTests(unittest.TestCase):
             with self.subTest(mode=mode, case=case), self.assertRaises(ValueError):
                 verify([31], 1, mode, case=case, inject=True)
 
+    def test_replay_accepts_with_cte(self):
+        from replay import load_record
+        from differential import SCHEMAS
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "cte.json"
+            record = {
+                "format": "vec-sql/failure-v1",
+                "engine": "vectorized",
+                "passes": "all",
+                "threads": 1,
+                "oracle": "sqlite",
+                "tables": {k: [v, []] for k, v in SCHEMAS.items()},
+                "sql": "WITH cte AS (SELECT 1 AS x) SELECT x FROM cte",
+            }
+            p.write_text(json.dumps(record), encoding="utf-8")
+            loaded = load_record(p)
+            self.assertEqual(loaded["sql"], record["sql"])
+
 
 if __name__ == "__main__":
     unittest.main()

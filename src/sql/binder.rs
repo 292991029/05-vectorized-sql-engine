@@ -331,7 +331,6 @@ impl BoundExpr {
 #[derive(Debug, Clone)]
 struct ScopeColumn {
     table_qualifier: String,
-    table_raw_name: String,
     col_name: String,
     index: usize,
     data_type: LogicalType,
@@ -344,14 +343,13 @@ struct Scope {
 }
 
 impl Scope {
-    fn from_schema(table_raw_name: &str, qualifier: &str, schema: &Schema) -> Self {
+    fn from_schema(_table_raw_name: &str, qualifier: &str, schema: &Schema) -> Self {
         let columns = schema
             .columns
             .iter()
             .enumerate()
             .map(|(i, c)| ScopeColumn {
                 table_qualifier: qualifier.to_string(),
-                table_raw_name: table_raw_name.to_string(),
                 col_name: c.name.clone(),
                 index: i,
                 data_type: c.data_type.clone(),
@@ -367,7 +365,6 @@ impl Scope {
         for c in &right.columns {
             columns.push(ScopeColumn {
                 table_qualifier: c.table_qualifier.clone(),
-                table_raw_name: c.table_raw_name.clone(),
                 col_name: c.col_name.clone(),
                 index: c.index + offset,
                 data_type: c.data_type.clone(),
@@ -410,8 +407,7 @@ impl Scope {
             .columns
             .iter()
             .filter(|c| {
-                (c.table_qualifier.eq_ignore_ascii_case(table)
-                    || c.table_raw_name.eq_ignore_ascii_case(table))
+                c.table_qualifier.eq_ignore_ascii_case(table)
                     && c.col_name.eq_ignore_ascii_case(column)
             })
             .collect();
@@ -667,13 +663,31 @@ fn bind_order_keys(
     let visible_len = columns.len();
     let mut keys = Vec::with_capacity(stmt.order_by.len());
     for order in &stmt.order_by {
-        let alias = match &order.expr {
-            Expr::Ident(name) => columns[..visible_len]
-                .iter()
-                .position(|col| col.name.eq_ignore_ascii_case(name)),
+        let ordinal = match &order.expr {
+            Expr::IntegerLit(s) => {
+                let pos = s.parse::<usize>().map_err(|_| {
+                    EngineError::BindError(format!("invalid ORDER BY ordinal '{s}'"))
+                })?;
+                if pos == 0 || pos > visible_len {
+                    return Err(EngineError::BindError(format!(
+                        "ORDER BY position {pos} out of range 1..={visible_len}"
+                    )));
+                }
+                Some(pos - 1)
+            }
             _ => None,
         };
-        let index = if let Some(index) = alias {
+        let alias = if ordinal.is_none() {
+            match &order.expr {
+                Expr::Ident(name) => columns[..visible_len]
+                    .iter()
+                    .position(|col| col.name.eq_ignore_ascii_case(name)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let index = if let Some(index) = ordinal.or(alias) {
             index
         } else {
             let bound = bind(&order.expr)?;
@@ -737,10 +751,7 @@ fn bind_plain_pipeline(
                 let matched: Vec<&ScopeColumn> = scope
                     .columns
                     .iter()
-                    .filter(|c| {
-                        c.table_qualifier.eq_ignore_ascii_case(q)
-                            || c.table_raw_name.eq_ignore_ascii_case(q)
-                    })
+                    .filter(|c| c.table_qualifier.eq_ignore_ascii_case(q))
                     .collect();
                 if matched.is_empty() {
                     return Err(EngineError::BindError(format!(
@@ -1015,6 +1026,7 @@ impl<'a> AggRewriteCtx<'a> {
             ))),
             Expr::IntegerLit(_)
             | Expr::DecimalLit(_)
+            | Expr::FloatLit(_)
             | Expr::StringLit(_)
             | Expr::BoolLit(_)
             | Expr::NullLit
@@ -1108,6 +1120,12 @@ impl<'a> AggRewriteCtx<'a> {
                 let mut result_type = LogicalType::Null;
                 for (w, t) in when_then {
                     let bw = self.rewrite_post_agg(w, num_groups_fixed)?;
+                    if !matches!(bw.data_type(), LogicalType::Boolean | LogicalType::Null) {
+                        return Err(EngineError::TypeError(format!(
+                            "CASE WHEN condition must be BOOLEAN, got {}",
+                            bw.data_type()
+                        )));
+                    }
                     let bt = self.rewrite_post_agg(t, num_groups_fixed)?;
                     result_type = result_type.common_supertype(&bt.data_type())?;
                     branches.push((bw, bt));
@@ -1393,6 +1411,12 @@ fn bind_expr_simple(expr: &Expr, scope: &Scope) -> Result<BoundExpr> {
                 precision,
                 scale,
             }))
+        }
+        Expr::FloatLit(s) => {
+            let v = s
+                .parse::<f64>()
+                .map_err(|_| EngineError::TypeError(format!("invalid float literal '{s}'")))?;
+            Ok(BoundExpr::Literal(ScalarValue::Float64(v)))
         }
         Expr::StringLit(s) => Ok(BoundExpr::Literal(ScalarValue::Utf8(s.clone()))),
         Expr::BoolLit(b) => Ok(BoundExpr::Literal(ScalarValue::Boolean(*b))),
@@ -1900,6 +1924,12 @@ fn bind_expr_with_windows(
                 let mut result_type = LogicalType::Null;
                 for (w, t) in when_then {
                     let bw = inner(w, windows, base_cols, bind_sub)?;
+                    if !matches!(bw.data_type(), LogicalType::Boolean | LogicalType::Null) {
+                        return Err(EngineError::TypeError(format!(
+                            "CASE WHEN condition must be BOOLEAN, got {}",
+                            bw.data_type()
+                        )));
+                    }
                     let bt = inner(t, windows, base_cols, bind_sub)?;
                     result_type = result_type.common_supertype(&bt.data_type())?;
                     branches.push((bw, bt));
@@ -2067,6 +2097,12 @@ fn bind_post_agg_expr_or_window(
             let mut result_type = LogicalType::Null;
             for (w, t) in when_then {
                 let bw = bind_post_agg_expr_or_window(w, ctx, num_groups, windows)?;
+                if !matches!(bw.data_type(), LogicalType::Boolean | LogicalType::Null) {
+                    return Err(EngineError::TypeError(format!(
+                        "CASE WHEN condition must be BOOLEAN, got {}",
+                        bw.data_type()
+                    )));
+                }
                 let bt = bind_post_agg_expr_or_window(t, ctx, num_groups, windows)?;
                 result_type = result_type.common_supertype(&bt.data_type())?;
                 branches.push((bw, bt));

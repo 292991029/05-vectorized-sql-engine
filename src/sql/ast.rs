@@ -121,6 +121,7 @@ pub enum Expr {
     QualifiedIdent { table: String, column: String },
     IntegerLit(String),
     DecimalLit(String),
+    FloatLit(String),
     StringLit(String),
     BoolLit(bool),
     NullLit,

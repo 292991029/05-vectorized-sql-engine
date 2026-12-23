@@ -87,6 +87,8 @@ SELECT SUM(price * (1 - discount)) AS revenue, COUNT(*) AS cnt FROM wide WHERE s
 | **Vectorized (+ 全量 RBO + AVX2 + Morsel 并行, 24T)** | **12.78** | **`311.5×`** |
 
 > \* Phase 4 历史记录；现已在第 1 节补充与真实 DuckDB 2.0.1 的同场压测数据。
+>
+> **复现脚本口径说明**：仓库内的 `benchmarks/run_benchmarks.py` 仅复现本节（第 2 节）的 **6M × 20 列宽表 RowGroup 裁剪基准**（依赖 `bench_wide` 示例，与 SQLite 500k 行线性外推对比），且运行后会**覆写** `benchmarks/results.md` 与 `benchmarks/speedup_chart.svg`。第 1 节的 TPC-H SF1（`customer` / `orders` / `lineitem`）vs `DuckDB 2.0.1` 对比表为离线独立基准运行产出，不在 `run_benchmarks.py` 的自动复现范围内。
 
 ```text
 EXPLAIN ANALYZE (24T, 6M×20 wide table)

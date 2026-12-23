@@ -111,9 +111,13 @@ where
                     }
                 } else if matches!(
                     call.func,
-                    WindowFunc::Sum | WindowFunc::CountStar | WindowFunc::Count
+                    WindowFunc::Sum
+                        | WindowFunc::CountStar
+                        | WindowFunc::Count
+                        | WindowFunc::Rank
+                        | WindowFunc::DenseRank
                 ) {
-                    // Whole partition is one frame when ORDER BY is omitted.
+                    // Whole partition is one frame / peer group when ORDER BY is omitted.
                     group_end = part.len();
                 }
 

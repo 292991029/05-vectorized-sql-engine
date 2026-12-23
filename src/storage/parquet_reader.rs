@@ -35,6 +35,13 @@ impl ParquetTableSource {
         let mut cols = Vec::with_capacity(schema_descr.num_columns());
         for i in 0..schema_descr.num_columns() {
             let desc = schema_descr.column(i);
+            if desc.max_rep_level() > 0 {
+                return Err(EngineError::StorageError(format!(
+                    "repeated/nested Parquet column '{}' is not supported (max_rep_level={})",
+                    desc.name(),
+                    desc.max_rep_level()
+                )));
+            }
             let logical_type = parquet_to_logical_type(&desc)?;
             let nullable = desc.max_def_level() > 0;
             cols.push(ColumnDef::new(desc.name().to_string(), logical_type, nullable));
@@ -386,12 +393,28 @@ fn extract_min_max(
             s.max_opt().map(|&v| ScalarValue::Float64(v)),
         ),
         Statistics::ByteArray(s) => (
-            s.min_opt().and_then(|b| bytes_to_scalar(b.data(), logical_type)),
-            s.max_opt().and_then(|b| bytes_to_scalar(b.data(), logical_type)),
+            if !matches!(logical_type, LogicalType::Utf8) || s.min_is_exact() {
+                s.min_opt().and_then(|b| bytes_to_scalar(b.data(), logical_type))
+            } else {
+                None
+            },
+            if !matches!(logical_type, LogicalType::Utf8) || s.max_is_exact() {
+                s.max_opt().and_then(|b| bytes_to_scalar(b.data(), logical_type))
+            } else {
+                None
+            },
         ),
         Statistics::FixedLenByteArray(s) => (
-            s.min_opt().and_then(|b| bytes_to_scalar(b.data(), logical_type)),
-            s.max_opt().and_then(|b| bytes_to_scalar(b.data(), logical_type)),
+            if !matches!(logical_type, LogicalType::Utf8) || s.min_is_exact() {
+                s.min_opt().and_then(|b| bytes_to_scalar(b.data(), logical_type))
+            } else {
+                None
+            },
+            if !matches!(logical_type, LogicalType::Utf8) || s.max_is_exact() {
+                s.max_opt().and_then(|b| bytes_to_scalar(b.data(), logical_type))
+            } else {
+                None
+            },
         ),
         Statistics::Int96(_) => (None, None),
     }

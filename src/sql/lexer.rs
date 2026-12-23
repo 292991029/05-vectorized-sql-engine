@@ -285,8 +285,26 @@ impl<'a> Lexer<'a> {
                 self.advance_byte();
             }
         }
+        let mut is_float = false;
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            let exp_pos = self.offset;
+            let mut look = self.offset + 1;
+            if matches!(self.bytes.get(look), Some(b'+' | b'-')) {
+                look += 1;
+            }
+            if matches!(self.bytes.get(look), Some(b'0'..=b'9')) {
+                is_float = true;
+                self.offset = look;
+                self.col += look - exp_pos;
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.advance_byte();
+                }
+            }
+        }
         let text = self.input[start..self.offset].to_string();
-        if is_decimal {
+        if is_float {
+            TokenKind::Float(text)
+        } else if is_decimal {
             TokenKind::Decimal(text)
         } else {
             TokenKind::Integer(text)

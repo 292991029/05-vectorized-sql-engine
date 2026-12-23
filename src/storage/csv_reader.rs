@@ -80,10 +80,10 @@ impl CsvTableSource {
             line_buf = owned;
         }
 
-        let first_fields = parse_csv_fields(&line_buf, delimiter)?;
+        let first_fields = parse_csv_fields_with_quote_flags(&line_buf, delimiter)?;
         let num_cols = first_fields.len();
         let headers: Vec<String> = if opts.has_header {
-            first_fields.clone()
+            first_fields.iter().map(|(s, _)| s.clone()).collect()
         } else {
             (0..num_cols).map(|i| format!("col_{i}")).collect()
         };
@@ -95,15 +95,20 @@ impl CsvTableSource {
 
         if !opts.has_header {
             sample_bytes += first_bytes as u64;
-            for (i, field) in first_fields.iter().enumerate().take(num_cols) {
-                let trimmed = field.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let cell_ty = infer_cell_type(trimmed);
-                if matches!(cell_ty, LogicalType::Int64 | LogicalType::Decimal64 { .. }) {
-                    widths[i].observe(trimmed);
-                }
+            for (i, (field, quoted)) in first_fields.iter().enumerate().take(num_cols) {
+                let cell_ty = if *quoted && field.trim().is_empty() && !field.is_empty() {
+                    LogicalType::Utf8
+                } else {
+                    let trimmed = field.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let ty = infer_cell_type(trimmed);
+                    if matches!(ty, LogicalType::Int64 | LogicalType::Decimal64 { .. }) {
+                        widths[i].observe(trimmed);
+                    }
+                    ty
+                };
                 inferred[i] = Some(cell_ty);
             }
             sample_rows += 1;
@@ -115,16 +120,21 @@ impl CsvTableSource {
                 break;
             }
             sample_bytes += n as u64;
-            let fields = parse_csv_fields(&line_buf, delimiter)?;
-            for (i, field) in fields.iter().enumerate().take(num_cols) {
-                let trimmed = field.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let cell_ty = infer_cell_type(trimmed);
-                if matches!(cell_ty, LogicalType::Int64 | LogicalType::Decimal64 { .. }) {
-                    widths[i].observe(trimmed);
-                }
+            let fields = parse_csv_fields_with_quote_flags(&line_buf, delimiter)?;
+            for (i, (field, quoted)) in fields.iter().enumerate().take(num_cols) {
+                let cell_ty = if *quoted && field.trim().is_empty() && !field.is_empty() {
+                    LogicalType::Utf8
+                } else {
+                    let trimmed = field.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let ty = infer_cell_type(trimmed);
+                    if matches!(ty, LogicalType::Int64 | LogicalType::Decimal64 { .. }) {
+                        widths[i].observe(trimmed);
+                    }
+                    ty
+                };
                 inferred[i] = Some(match &inferred[i] {
                     None => cell_ty,
                     Some(prev) => widen_inferred_type(prev, &cell_ty),
@@ -443,18 +453,20 @@ impl CsvBatchReader {
 
         let mut row_count = 0usize;
         while row_count < VECTOR_SIZE {
+            let (skipped, rec_bytes) =
+                read_csv_record_with_offset(&mut self.reader, &mut self.line_buf)?;
+            if rec_bytes == 0 {
+                self.eof = true;
+                break;
+            }
+            let record_start = self.pos + skipped as u64;
+            self.pos += (skipped + rec_bytes) as u64;
             if let Some(end) = self.end_byte
-                && self.pos >= end
+                && record_start >= end
             {
                 self.eof = true;
                 break;
             }
-            let n = read_csv_record(&mut self.reader, &mut self.line_buf)?;
-            if n == 0 {
-                self.eof = true;
-                break;
-            }
-            self.pos += n as u64;
             if self.strip_bom_first {
                 self.strip_bom_first = false;
                 if let Some(stripped) = self.line_buf.strip_prefix('\u{FEFF}') {
@@ -462,11 +474,15 @@ impl CsvBatchReader {
                     self.line_buf = owned;
                 }
             }
-            let fields = parse_csv_fields(&self.line_buf, self.delimiter)?;
+            let fields = parse_csv_fields_with_quote_flags(&self.line_buf, self.delimiter)?;
             for (out_idx, &src_idx) in self.projected_indices.iter().enumerate() {
-                let raw = fields.get(src_idx).map(String::as_str).unwrap_or("");
+                let (raw, quoted) = fields
+                    .get(src_idx)
+                    .map(|(s, q)| (s.as_str(), *q))
+                    .unwrap_or(("", false));
+                let val = if quoted { raw } else { raw.trim() };
                 builders[out_idx]
-                    .push_str(raw.trim(), row_count)
+                    .push_str(val, quoted, row_count)
                     .map_err(|e| {
                         EngineError::StorageError(format!(
                             "CSV '{}' col '{}' row {}: {e}",
@@ -529,18 +545,23 @@ impl ColBuilder {
         }
     }
 
-    fn push_str(&mut self, s: &str, row_idx: usize) -> Result<()> {
-        let is_null = s.is_empty();
+    fn push_str(&mut self, s: &str, quoted: bool, row_idx: usize) -> Result<()> {
+        let trimmed = s.trim();
+        let is_null = trimmed.is_empty();
         match self {
             Self::Bool(v, m) => {
                 if is_null {
                     v.push(0);
                     m.set_null(row_idx);
                 } else {
-                    match s.to_ascii_lowercase().as_str() {
+                    match trimmed.to_ascii_lowercase().as_str() {
                         "true" | "t" | "1" | "yes" => v.push(1),
                         "false" | "f" | "0" | "no" => v.push(0),
-                        _ => return Err(EngineError::TypeError(format!("invalid boolean '{s}'"))),
+                        _ => {
+                            return Err(EngineError::TypeError(format!(
+                                "invalid boolean '{trimmed}'"
+                            )));
+                        }
                     }
                 }
             }
@@ -549,9 +570,9 @@ impl ColBuilder {
                     v.push(0);
                     m.set_null(row_idx);
                 } else {
-                    let parsed = s
+                    let parsed = trimmed
                         .parse::<i32>()
-                        .map_err(|_| EngineError::TypeError(format!("invalid INT32 '{s}'")))?;
+                        .map_err(|_| EngineError::TypeError(format!("invalid INT32 '{trimmed}'")))?;
                     v.push(parsed);
                 }
             }
@@ -560,9 +581,9 @@ impl ColBuilder {
                     v.push(0);
                     m.set_null(row_idx);
                 } else {
-                    let parsed = s
+                    let parsed = trimmed
                         .parse::<i64>()
-                        .map_err(|_| EngineError::TypeError(format!("invalid INT64 '{s}'")))?;
+                        .map_err(|_| EngineError::TypeError(format!("invalid INT64 '{trimmed}'")))?;
                     v.push(parsed);
                 }
             }
@@ -571,9 +592,9 @@ impl ColBuilder {
                     v.push(0.0);
                     m.set_null(row_idx);
                 } else {
-                    let parsed = s
+                    let parsed = trimmed
                         .parse::<f64>()
-                        .map_err(|_| EngineError::TypeError(format!("invalid FLOAT64 '{s}'")))?;
+                        .map_err(|_| EngineError::TypeError(format!("invalid FLOAT64 '{trimmed}'")))?;
                     v.push(parsed);
                 }
             }
@@ -582,12 +603,12 @@ impl ColBuilder {
                     v.push(0);
                     m.set_null(row_idx);
                 } else {
-                    let (raw, _prec, fs) = parse_decimal_str(s)?;
+                    let (raw, _prec, fs) = parse_decimal_str(trimmed)?;
                     // Reject a stale or manually supplied schema rather than
                     // silently rounding input that changed after registration.
                     if fs > *target_scale && raw % 10_i64.pow(u32::from(fs - *target_scale)) != 0 {
                         return Err(EngineError::StorageError(format!(
-                            "decimal '{s}' would lose precision at scale {target_scale}"
+                            "decimal '{trimmed}' would lose precision at scale {target_scale}"
                         )));
                     }
                     let scaled = rescale_decimal(raw, fs, *target_scale)?;
@@ -599,7 +620,7 @@ impl ColBuilder {
                     v.push(0);
                     m.set_null(row_idx);
                 } else {
-                    v.push(parse_date32(s)?);
+                    v.push(parse_date32(trimmed)?);
                 }
             }
             Self::Interval(v, m) => {
@@ -608,12 +629,12 @@ impl ColBuilder {
                     m.set_null(row_idx);
                 } else {
                     return Err(EngineError::TypeError(format!(
-                        "cannot parse CSV interval '{s}'"
+                        "cannot parse CSV interval '{trimmed}'"
                     )));
                 }
             }
             Self::Utf8(buf, m) => {
-                if is_null {
+                if s.is_empty() && !quoted {
                     buf.push_empty();
                     m.set_null(row_idx);
                 } else {
@@ -673,6 +694,19 @@ impl ColBuilder {
 /// Reads a single logical CSV record handling `\n`, `\r\n`, and quoted embedded newlines.
 /// Returns total bytes read including any skipped blank lines (`0` on EOF).
 fn read_csv_record(reader: &mut BufReader<File>, out: &mut String) -> Result<usize> {
+    let (skipped, rec_bytes) = read_csv_record_with_offset(reader, out)?;
+    Ok(if rec_bytes == 0 {
+        0
+    } else {
+        skipped + rec_bytes
+    })
+}
+
+/// Returns `(skipped_blank_bytes, record_bytes)`. When EOF is reached, `record_bytes == 0`.
+fn read_csv_record_with_offset(
+    reader: &mut BufReader<File>,
+    out: &mut String,
+) -> Result<(usize, usize)> {
     let mut skipped_bytes = 0usize;
     loop {
         out.clear();
@@ -702,19 +736,26 @@ fn read_csv_record(reader: &mut BufReader<File>, out: &mut String) -> Result<usi
         }
 
         if total_bytes == 0 {
-            return Ok(0);
+            return Ok((skipped_bytes, 0));
         }
         // Skip blank lines while preserving exact cumulative byte offset.
         if out.is_empty() && !in_quotes {
             skipped_bytes += total_bytes;
             continue;
         }
-        return Ok(skipped_bytes + total_bytes);
+        return Ok((skipped_bytes, total_bytes));
     }
 }
 
 /// Parses RFC-4180 CSV fields supporting double-quoted values and `""` escaped quotes.
 pub fn parse_csv_fields(line: &str, delimiter: u8) -> Result<Vec<String>> {
+    Ok(parse_csv_fields_with_quote_flags(line, delimiter)?
+        .into_iter()
+        .map(|(s, _)| s)
+        .collect())
+}
+
+fn parse_csv_fields_with_quote_flags(line: &str, delimiter: u8) -> Result<Vec<(String, bool)>> {
     let bytes = line.as_bytes();
     let mut fields = Vec::new();
     let mut i = 0usize;
@@ -749,13 +790,20 @@ pub fn parse_csv_fields(line: &str, delimiter: u8) -> Result<Vec<String>> {
                     "unterminated quoted CSV field in line: {line}"
                 )));
             }
-            fields.push(val);
+            fields.push((val, true));
+            while i < len && bytes[i] != delimiter && matches!(bytes[i], b' ' | b'\t') {
+                i += 1;
+            }
             if i < len && bytes[i] == delimiter {
                 i += 1;
                 if i == len {
-                    fields.push(String::new());
+                    fields.push((String::new(), false));
                     break;
                 }
+            } else if i < len {
+                return Err(EngineError::StorageError(format!(
+                    "unexpected characters after closing quote in CSV line: {line}"
+                )));
             } else {
                 break;
             }
@@ -764,11 +812,11 @@ pub fn parse_csv_fields(line: &str, delimiter: u8) -> Result<Vec<String>> {
             while i < len && bytes[i] != delimiter {
                 i += 1;
             }
-            fields.push(line[start..i].to_string());
+            fields.push((line[start..i].to_string(), false));
             if i < len && bytes[i] == delimiter {
                 i += 1;
                 if i == len {
-                    fields.push(String::new());
+                    fields.push((String::new(), false));
                     break;
                 }
             } else {

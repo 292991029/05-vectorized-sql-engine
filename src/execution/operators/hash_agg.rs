@@ -14,6 +14,14 @@ use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::time::Instant;
 
+fn canon_float_scalar(val: &ScalarValue) -> ScalarValue {
+    match val {
+        ScalarValue::Float64(v) if *v == 0.0 => ScalarValue::Float64(0.0),
+        ScalarValue::Float64(v) if v.is_nan() => ScalarValue::Float64(f64::NAN),
+        other => other.clone(),
+    }
+}
+
 /// Canonical SQL equality/hashing key for `COUNT(DISTINCT expr)` (non-NULL values only).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum DistinctKey {
@@ -253,11 +261,12 @@ impl AggState {
             },
             AggState::Min(cur) => {
                 if !val.is_null() {
+                    let cv = canon_float_scalar(val);
                     match cur {
-                        None => *cur = Some(val.clone()),
+                        None => *cur = Some(cv),
                         Some(existing) => {
-                            if val.partial_cmp_values(existing)? == Some(Ordering::Less) {
-                                *cur = Some(val.clone());
+                            if cv.total_cmp_values(existing)? == Ordering::Less {
+                                *cur = Some(cv);
                             }
                         }
                     }
@@ -265,11 +274,12 @@ impl AggState {
             }
             AggState::Max(cur) => {
                 if !val.is_null() {
+                    let cv = canon_float_scalar(val);
                     match cur {
-                        None => *cur = Some(val.clone()),
+                        None => *cur = Some(cv),
                         Some(existing) => {
-                            if val.partial_cmp_values(existing)? == Some(Ordering::Greater) {
-                                *cur = Some(val.clone());
+                            if cv.total_cmp_values(existing)? == Ordering::Greater {
+                                *cur = Some(cv);
                             }
                         }
                     }
@@ -494,23 +504,29 @@ impl AggState {
                 *sa += *sb;
                 *ca += *cb;
             }
-            (AggState::Min(a), AggState::Min(Some(bv))) => match a {
-                None => *a = Some(bv.clone()),
-                Some(av) => {
-                    if bv.partial_cmp_values(av)? == Some(Ordering::Less) {
-                        *a = Some(bv.clone());
+            (AggState::Min(a), AggState::Min(Some(bv))) => {
+                let cv = canon_float_scalar(bv);
+                match a {
+                    None => *a = Some(cv),
+                    Some(av) => {
+                        if cv.total_cmp_values(av)? == Ordering::Less {
+                            *a = Some(cv);
+                        }
                     }
                 }
-            },
+            }
             (AggState::Min(_), AggState::Min(None)) => {}
-            (AggState::Max(a), AggState::Max(Some(bv))) => match a {
-                None => *a = Some(bv.clone()),
-                Some(av) => {
-                    if bv.partial_cmp_values(av)? == Some(Ordering::Greater) {
-                        *a = Some(bv.clone());
+            (AggState::Max(a), AggState::Max(Some(bv))) => {
+                let cv = canon_float_scalar(bv);
+                match a {
+                    None => *a = Some(cv),
+                    Some(av) => {
+                        if cv.total_cmp_values(av)? == Ordering::Greater {
+                            *a = Some(cv);
+                        }
                     }
                 }
-            },
+            }
             (AggState::Max(_), AggState::Max(None)) => {}
             _ => {
                 return Err(EngineError::ExecutionError(
@@ -680,7 +696,7 @@ impl VectorizedHashAggregate {
                 if is_new {
                     group_hashes.push(h);
                     for (ks, kv) in group_keys.iter_mut().zip(key_vecs.iter()) {
-                        ks.push_from_vector(kv, row);
+                        ks.push_from_vector(kv, row)?;
                     }
                     group_states.push(self.aggs.iter().map(AggState::init).collect());
                 }
@@ -741,7 +757,7 @@ pub fn keys_equal_for_group(a: &[ScalarValue], b: &[ScalarValue]) -> bool {
         if x.is_null() || y.is_null() {
             return false;
         }
-        if !matches!(x.partial_cmp_values(y), Ok(Some(Ordering::Equal))) {
+        if !matches!(x.total_cmp_values(y), Ok(Ordering::Equal)) {
             return false;
         }
     }

@@ -31,20 +31,24 @@ pub fn hash_bytes(bytes: &[u8]) -> u64 {
     mix64(h)
 }
 
+#[inline]
+pub fn canonical_f64_bits(x: f64) -> u64 {
+    if x == 0.0 {
+        0.0_f64.to_bits()
+    } else if x.is_nan() {
+        f64::NAN.to_bits()
+    } else {
+        x.to_bits()
+    }
+}
+
 pub fn hash_scalar(v: &ScalarValue) -> u64 {
     match v {
         ScalarValue::Null => NULL_HASH,
         ScalarValue::Boolean(b) => mix64(u64::from(*b) + 17),
         ScalarValue::Int32(x) => mix64(*x as i64 as u64),
         ScalarValue::Int64(x) => mix64(*x as u64),
-        ScalarValue::Float64(x) => {
-            let bits = if *x == 0.0 {
-                0.0_f64.to_bits()
-            } else {
-                x.to_bits()
-            };
-            mix64(bits)
-        }
+        ScalarValue::Float64(x) => mix64(canonical_f64_bits(*x)),
         ScalarValue::Decimal64 { value, scale, .. } => {
             combine_hash(mix64(*value as u64), mix64(u64::from(*scale)))
         }
@@ -90,15 +94,7 @@ pub fn hash_vector_row(vec: &ColumnVector, row: usize) -> u64 {
                 FlatData::Bool(v) => mix64(u64::from(v[phys] != 0) + 17),
                 FlatData::Int32(v) => mix64(v[phys] as i64 as u64),
                 FlatData::Int64(v) => mix64(v[phys] as u64),
-                FlatData::Float64(v) => {
-                    let x = v[phys];
-                    let bits = if x == 0.0 {
-                        0.0_f64.to_bits()
-                    } else {
-                        x.to_bits()
-                    };
-                    mix64(bits)
-                }
+                FlatData::Float64(v) => mix64(canonical_f64_bits(v[phys])),
                 FlatData::Decimal64(v) => {
                     let scale = match logical_type {
                         LogicalType::Decimal64 { scale, .. } => *scale,

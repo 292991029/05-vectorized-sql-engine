@@ -21,8 +21,9 @@ def load_record(path):
         raise ValueError("文件的参考数据库不受支持")
     if {key: pair[0] for key, pair in record["tables"].items()} != SCHEMAS:
         raise ValueError("输入表结构与此版本不匹配")
-    if not record["sql"].strip().upper().startswith("SELECT "):
-        raise ValueError("只允许回放 SELECT")
+    head = record["sql"].lstrip().split(None, 1)
+    if not head or head[0].upper() not in ("SELECT", "WITH"):
+        raise ValueError("只允许回放 SELECT 或 WITH 查询")
     return record
 
 

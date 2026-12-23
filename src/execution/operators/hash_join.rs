@@ -51,7 +51,7 @@ impl BuiltHashTable {
             let sel = chunk.selection().map(SelectionVector::as_slice);
 
             for (cs, col_vec) in cols.iter_mut().zip(chunk.columns.iter()) {
-                cs.push_chunk_column(col_vec, len, sel);
+                cs.push_chunk_column(col_vec, len, sel)?;
             }
 
             if !key_exprs.is_empty() {
@@ -61,7 +61,7 @@ impl BuiltHashTable {
                     .collect::<Result<Vec<_>>>()?;
 
                 for (ks, kv) in key_cols.iter_mut().zip(key_vecs.iter()) {
-                    ks.push_chunk_column(kv, len, None);
+                    ks.push_chunk_column(kv, len, None)?;
                 }
 
                 hash_key_vectors(&key_vecs, len, &mut batch_hashes);
@@ -141,7 +141,9 @@ impl BuiltHashTable {
 
         if probe_key_exprs.is_empty() {
             // Cross join / non-equi join (for LeftJoin with no equi keys, track per-row match cleanly).
-            if join_type == JoinType::Left && residual.is_some() {
+            if join_type == JoinType::Left
+                && let Some(res_expr) = residual
+            {
                 for probe_row in 0..len {
                     let mut matched = false;
                     for br in 0..self.num_rows {
@@ -153,16 +155,22 @@ impl BuiltHashTable {
                             &[probe_row as u32],
                             output_schema,
                         )?;
-                        let res_vec = match residual {
-                            Some(e) => eval_expr(e, &single)?,
-                            None => unreachable!(),
-                        };
+                        let res_vec = eval_expr(res_expr, &single)?;
                         if matches!(res_vec.value_at(0), ScalarValue::Boolean(true)) {
                             matched = true;
                             build_idx_buf.push(Some(br));
                             probe_idx_buf.push(probe_row as u32);
                             if probe_idx_buf.len() >= VECTOR_SIZE {
-                                flush_pairs(&mut build_idx_buf, &mut probe_idx_buf, &mut out_chunks)?;
+                                out_chunks.push(materialize_join_batch(
+                                    self,
+                                    probe_chunk,
+                                    build_side,
+                                    &build_idx_buf,
+                                    &probe_idx_buf,
+                                    output_schema,
+                                )?);
+                                build_idx_buf.clear();
+                                probe_idx_buf.clear();
                             }
                         }
                     }
@@ -170,7 +178,16 @@ impl BuiltHashTable {
                         build_idx_buf.push(None);
                         probe_idx_buf.push(probe_row as u32);
                         if probe_idx_buf.len() >= VECTOR_SIZE {
-                            flush_pairs(&mut build_idx_buf, &mut probe_idx_buf, &mut out_chunks)?;
+                            out_chunks.push(materialize_join_batch(
+                                self,
+                                probe_chunk,
+                                build_side,
+                                &build_idx_buf,
+                                &probe_idx_buf,
+                                output_schema,
+                            )?);
+                            build_idx_buf.clear();
+                            probe_idx_buf.clear();
                         }
                     }
                 }

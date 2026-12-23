@@ -1,9 +1,34 @@
 use crate::error::{EngineError, Result};
+use crate::types::scalar::cmp_f64_sql;
 use crate::types::{
     ColumnVector, FlatData, IntervalValue, LogicalType, ScalarValue, StringBuffer, ValidityMask,
     rescale_decimal, rescale_decimal128,
 };
 use std::cmp::Ordering;
+
+#[inline]
+fn canon_f64(x: f64) -> f64 {
+    if x == 0.0 {
+        0.0
+    } else if x.is_nan() {
+        f64::NAN
+    } else {
+        x
+    }
+}
+
+#[inline]
+fn decimal_scales_match(a: &LogicalType, b: &LogicalType) -> bool {
+    match (a, b) {
+        (LogicalType::Decimal64 { scale: s1, .. }, LogicalType::Decimal64 { scale: s2, .. }) => {
+            s1 == s2
+        }
+        (LogicalType::Decimal128 { scale: s1, .. }, LogicalType::Decimal128 { scale: s2, .. }) => {
+            s1 == s2
+        }
+        _ => true,
+    }
+}
 
 /// Unboxed growable columnar storage used by grouped `HashAggregate` key tables
 /// and `HashJoin` build tables to eliminate per-row `Vec<ScalarValue>` allocations.
@@ -142,7 +167,7 @@ impl ColumnStore {
             (StoreData::Bool(v), ScalarValue::Boolean(b)) => v.push(u8::from(*b)),
             (StoreData::Int32(v), ScalarValue::Int32(x)) => v.push(*x),
             (StoreData::Int64(v), ScalarValue::Int64(x)) => v.push(*x),
-            (StoreData::Float64(v), ScalarValue::Float64(x)) => v.push(*x),
+            (StoreData::Float64(v), ScalarValue::Float64(x)) => v.push(canon_f64(*x)),
             (
                 StoreData::Decimal64(v),
                 ScalarValue::Decimal64 {
@@ -197,19 +222,22 @@ impl ColumnStore {
 
     /// Appends row `row` from `vec` without boxing into `ScalarValue` on common typed paths.
     #[inline]
-    pub fn push_from_vector(&mut self, vec: &ColumnVector, row: usize) {
+    pub fn push_from_vector(&mut self, vec: &ColumnVector, row: usize) -> Result<()> {
         let (base, phys) = resolve_vector_row(vec, row);
         match base {
             ColumnVector::Constant { value, .. } => {
-                if self.push_scalar(value).is_err() {
-                    self.push_null();
-                }
+                self.push_scalar(value)?;
             }
-            ColumnVector::Flat { data, validity, .. } => {
-                if !validity.is_valid(phys) {
+            ColumnVector::Flat {
+                logical_type,
+                data,
+                validity,
+            } => {
+                if matches!(data, FlatData::Null(_)) || !validity.is_valid(phys) {
                     self.push_null();
-                    return;
+                    return Ok(());
                 }
+                let scales_ok = decimal_scales_match(&self.logical_type, logical_type);
                 let matched = match (&mut self.data, data) {
                     (StoreData::Bool(dst), FlatData::Bool(src)) => {
                         dst.push(src[phys]);
@@ -224,14 +252,14 @@ impl ColumnStore {
                         true
                     }
                     (StoreData::Float64(dst), FlatData::Float64(src)) => {
+                        dst.push(canon_f64(src[phys]));
+                        true
+                    }
+                    (StoreData::Decimal64(dst), FlatData::Decimal64(src)) if scales_ok => {
                         dst.push(src[phys]);
                         true
                     }
-                    (StoreData::Decimal64(dst), FlatData::Decimal64(src)) => {
-                        dst.push(src[phys]);
-                        true
-                    }
-                    (StoreData::Decimal128(dst), FlatData::Decimal128(src)) => {
+                    (StoreData::Decimal128(dst), FlatData::Decimal128(src)) if scales_ok => {
                         dst.push(src[phys]);
                         true
                     }
@@ -249,7 +277,7 @@ impl ColumnStore {
                     }
                     (StoreData::Null(n), _) => {
                         *n += 1;
-                        return;
+                        return Ok(());
                     }
                     _ => false,
                 };
@@ -257,27 +285,25 @@ impl ColumnStore {
                     self.mark_valid();
                 } else {
                     let sv = base.value_at(phys);
-                    if self.push_scalar(&sv).is_err() {
-                        self.push_null();
-                    }
+                    self.push_scalar(&sv)?;
                 }
             }
             ColumnVector::Dictionary { .. } => {
                 let sv = vec.value_at(row);
-                if self.push_scalar(&sv).is_err() {
-                    self.push_null();
-                }
+                self.push_scalar(&sv)?;
             }
         }
+        Ok(())
     }
 
     /// Appends row `row` directly from another `ColumnStore` (used during parallel group merge).
     #[inline]
-    pub fn push_from_store(&mut self, other: &ColumnStore, row: usize) {
+    pub fn push_from_store(&mut self, other: &ColumnStore, row: usize) -> Result<()> {
         if !other.is_valid(row) {
             self.push_null();
-            return;
+            return Ok(());
         }
+        let scales_ok = decimal_scales_match(&self.logical_type, &other.logical_type);
         let matched = match (&mut self.data, &other.data) {
             (StoreData::Bool(d), StoreData::Bool(s)) => {
                 d.push(s[row]);
@@ -292,14 +318,14 @@ impl ColumnStore {
                 true
             }
             (StoreData::Float64(d), StoreData::Float64(s)) => {
+                d.push(canon_f64(s[row]));
+                true
+            }
+            (StoreData::Decimal64(d), StoreData::Decimal64(s)) if scales_ok => {
                 d.push(s[row]);
                 true
             }
-            (StoreData::Decimal64(d), StoreData::Decimal64(s)) => {
-                d.push(s[row]);
-                true
-            }
-            (StoreData::Decimal128(d), StoreData::Decimal128(s)) => {
+            (StoreData::Decimal128(d), StoreData::Decimal128(s)) if scales_ok => {
                 d.push(s[row]);
                 true
             }
@@ -317,7 +343,7 @@ impl ColumnStore {
             }
             (StoreData::Null(n), _) => {
                 *n += 1;
-                return;
+                return Ok(());
             }
             _ => false,
         };
@@ -325,70 +351,80 @@ impl ColumnStore {
             self.mark_valid();
         } else {
             let sv = other.value_at(row);
-            if self.push_scalar(&sv).is_err() {
-                self.push_null();
-            }
+            self.push_scalar(&sv)?;
         }
+        Ok(())
     }
 
     /// Bulk appends all logical rows from a `DataChunk` column vector into this store.
-    pub fn push_chunk_column(&mut self, vec: &ColumnVector, len: usize, sel: Option<&[u32]>) {
+    pub fn push_chunk_column(
+        &mut self,
+        vec: &ColumnVector,
+        len: usize,
+        sel: Option<&[u32]>,
+    ) -> Result<()> {
         if let Some(indices) = sel {
             for &phys in indices.iter().take(len) {
-                self.push_from_vector(vec, phys as usize);
+                self.push_from_vector(vec, phys as usize)?;
             }
-            return;
+            return Ok(());
         }
         // Fast path: flat all-valid matching column copy.
-        if let ColumnVector::Flat { data, validity, .. } = vec
+        if let ColumnVector::Flat {
+            logical_type,
+            data,
+            validity,
+        } = vec
             && validity.is_all_valid()
             && self.validity.is_none()
         {
+            let scales_ok = decimal_scales_match(&self.logical_type, logical_type);
             match (&mut self.data, data) {
                 (StoreData::Bool(d), FlatData::Bool(s)) => {
                     d.extend_from_slice(&s[..len]);
-                    return;
+                    return Ok(());
                 }
                 (StoreData::Int32(d), FlatData::Int32(s)) => {
                     d.extend_from_slice(&s[..len]);
-                    return;
+                    return Ok(());
                 }
                 (StoreData::Int64(d), FlatData::Int64(s)) => {
                     d.extend_from_slice(&s[..len]);
-                    return;
+                    return Ok(());
                 }
                 (StoreData::Float64(d), FlatData::Float64(s)) => {
-                    d.extend_from_slice(&s[..len]);
-                    return;
+                    d.extend(s[..len].iter().copied().map(canon_f64));
+                    return Ok(());
                 }
-                (StoreData::Decimal64(d), FlatData::Decimal64(s)) => {
+                (StoreData::Decimal64(d), FlatData::Decimal64(s)) if scales_ok => {
                     d.extend_from_slice(&s[..len]);
-                    return;
+                    return Ok(());
                 }
-                (StoreData::Decimal128(d), FlatData::Decimal128(s)) => {
+                (StoreData::Decimal128(d), FlatData::Decimal128(s)) if scales_ok => {
                     d.extend_from_slice(&s[..len]);
-                    return;
+                    return Ok(());
                 }
                 (StoreData::Date32(d), FlatData::Date32(s)) => {
                     d.extend_from_slice(&s[..len]);
-                    return;
+                    return Ok(());
                 }
                 (StoreData::Interval(d), FlatData::Interval(s)) => {
                     d.extend_from_slice(&s[..len]);
-                    return;
+                    return Ok(());
                 }
                 (StoreData::Utf8(d), FlatData::Utf8(s)) => {
                     for &view in s.views.iter().take(len) {
                         d.push_view(view, &s.arena);
                     }
-                    return;
+                    return Ok(());
                 }
                 _ => {}
             }
         }
         for row in 0..len {
-            self.push_from_vector(vec, row);
+            self.push_from_vector(vec, row)?;
         }
+        Ok(())
     }
 
     pub fn value_at(&self, row: usize) -> ScalarValue {
@@ -450,34 +486,55 @@ impl ColumnStore {
                 if !s_valid || !v_valid {
                     return false;
                 }
-                matches!(
-                    self.value_at(store_row).partial_cmp_values(value),
-                    Ok(Some(Ordering::Equal))
-                )
+                let sv = self.value_at(store_row);
+                if null_eq {
+                    matches!(sv.total_cmp_values(value), Ok(Ordering::Equal))
+                } else {
+                    matches!(sv.partial_cmp_values(value), Ok(Some(Ordering::Equal)))
+                }
             }
-            ColumnVector::Flat { data, validity, .. } => {
-                let v_valid = validity.is_valid(phys);
+            ColumnVector::Flat {
+                logical_type,
+                data,
+                validity,
+            } => {
+                let v_valid = !matches!(data, FlatData::Null(_)) && validity.is_valid(phys);
                 if !s_valid && !v_valid {
                     return null_eq;
                 }
                 if !s_valid || !v_valid {
                     return false;
                 }
+                let scales_ok = decimal_scales_match(&self.logical_type, logical_type);
                 match (&self.data, data) {
                     (StoreData::Bool(a), FlatData::Bool(b)) => a[store_row] == b[phys],
                     (StoreData::Int32(a), FlatData::Int32(b)) => a[store_row] == b[phys],
                     (StoreData::Int64(a), FlatData::Int64(b)) => a[store_row] == b[phys],
-                    (StoreData::Float64(a), FlatData::Float64(b)) => a[store_row] == b[phys],
-                    (StoreData::Decimal64(a), FlatData::Decimal64(b)) => a[store_row] == b[phys],
-                    (StoreData::Decimal128(a), FlatData::Decimal128(b)) => a[store_row] == b[phys],
+                    (StoreData::Float64(a), FlatData::Float64(b)) => {
+                        if null_eq {
+                            cmp_f64_sql(a[store_row], b[phys]) == Ordering::Equal
+                        } else {
+                            a[store_row] == b[phys]
+                        }
+                    }
+                    (StoreData::Decimal64(a), FlatData::Decimal64(b)) if scales_ok => {
+                        a[store_row] == b[phys]
+                    }
+                    (StoreData::Decimal128(a), FlatData::Decimal128(b)) if scales_ok => {
+                        a[store_row] == b[phys]
+                    }
                     (StoreData::Date32(a), FlatData::Date32(b)) => a[store_row] == b[phys],
                     (StoreData::Interval(a), FlatData::Interval(b)) => a[store_row] == b[phys],
                     (StoreData::Utf8(a), FlatData::Utf8(b)) => a.eq_at(store_row, b, phys),
-                    _ => matches!(
-                        self.value_at(store_row)
-                            .partial_cmp_values(&base.value_at(phys)),
-                        Ok(Some(Ordering::Equal))
-                    ),
+                    _ => {
+                        let sv = self.value_at(store_row);
+                        let vv = base.value_at(phys);
+                        if null_eq {
+                            matches!(sv.total_cmp_values(&vv), Ok(Ordering::Equal))
+                        } else {
+                            matches!(sv.partial_cmp_values(&vv), Ok(Some(Ordering::Equal)))
+                        }
+                    }
                 }
             }
             ColumnVector::Dictionary { .. } => {
@@ -489,10 +546,12 @@ impl ColumnStore {
                 if !s_valid || !v_valid {
                     return false;
                 }
-                matches!(
-                    self.value_at(store_row).partial_cmp_values(&vv),
-                    Ok(Some(Ordering::Equal))
-                )
+                let sv = self.value_at(store_row);
+                if null_eq {
+                    matches!(sv.total_cmp_values(&vv), Ok(Ordering::Equal))
+                } else {
+                    matches!(sv.partial_cmp_values(&vv), Ok(Some(Ordering::Equal)))
+                }
             }
         }
     }
@@ -514,21 +573,36 @@ impl ColumnStore {
         if !va || !vb {
             return false;
         }
+        let scales_ok = decimal_scales_match(&self.logical_type, &other.logical_type);
         match (&self.data, &other.data) {
             (StoreData::Bool(a), StoreData::Bool(b)) => a[row_a] == b[row_b],
             (StoreData::Int32(a), StoreData::Int32(b)) => a[row_a] == b[row_b],
             (StoreData::Int64(a), StoreData::Int64(b)) => a[row_a] == b[row_b],
-            (StoreData::Float64(a), StoreData::Float64(b)) => a[row_a] == b[row_b],
-            (StoreData::Decimal64(a), StoreData::Decimal64(b)) => a[row_a] == b[row_b],
-            (StoreData::Decimal128(a), StoreData::Decimal128(b)) => a[row_a] == b[row_b],
+            (StoreData::Float64(a), StoreData::Float64(b)) => {
+                if null_eq {
+                    cmp_f64_sql(a[row_a], b[row_b]) == Ordering::Equal
+                } else {
+                    a[row_a] == b[row_b]
+                }
+            }
+            (StoreData::Decimal64(a), StoreData::Decimal64(b)) if scales_ok => {
+                a[row_a] == b[row_b]
+            }
+            (StoreData::Decimal128(a), StoreData::Decimal128(b)) if scales_ok => {
+                a[row_a] == b[row_b]
+            }
             (StoreData::Date32(a), StoreData::Date32(b)) => a[row_a] == b[row_b],
             (StoreData::Interval(a), StoreData::Interval(b)) => a[row_a] == b[row_b],
             (StoreData::Utf8(a), StoreData::Utf8(b)) => a.eq_at(row_a, b, row_b),
-            _ => matches!(
-                self.value_at(row_a)
-                    .partial_cmp_values(&other.value_at(row_b)),
-                Ok(Some(Ordering::Equal))
-            ),
+            _ => {
+                let va = self.value_at(row_a);
+                let vb = other.value_at(row_b);
+                if null_eq {
+                    matches!(va.total_cmp_values(&vb), Ok(Ordering::Equal))
+                } else {
+                    matches!(va.partial_cmp_values(&vb), Ok(Some(Ordering::Equal)))
+                }
+            }
         }
     }
 

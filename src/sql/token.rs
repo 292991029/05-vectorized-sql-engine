@@ -142,6 +142,7 @@ pub enum TokenKind {
     Ident(String),
     Integer(String),
     Decimal(String),
+    Float(String),
     StringLit(String),
     Eq,
     NotEq,

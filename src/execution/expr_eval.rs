@@ -74,6 +74,9 @@ fn eval_selected(
             list,
             negated,
         } => {
+            if list.is_empty() {
+                return Ok(ColumnVector::constant(ScalarValue::Boolean(*negated)));
+            }
             let x = eval(inner)?;
             let list_vals = list.iter().map(eval).collect::<Result<Vec<_>>>()?;
             let mut out = Vec::with_capacity(len);
@@ -639,13 +642,37 @@ fn eval_binary(
             let mut out = Vec::with_capacity(len);
             if op == BinaryOp::Add {
                 match sel {
-                    Some(s) => out.extend(s.iter().take(len).map(|&idx| vals[idx as usize] + *c)),
-                    None => out.extend(vals[..len].iter().map(|&x| x + *c)),
+                    Some(s) => {
+                        for &idx in s.iter().take(len) {
+                            out.push(vals[idx as usize].checked_add(*c).ok_or_else(|| {
+                                EngineError::ExecutionError("decimal arithmetic overflow".to_string())
+                            })?);
+                        }
+                    }
+                    None => {
+                        for &x in &vals[..len] {
+                            out.push(x.checked_add(*c).ok_or_else(|| {
+                                EngineError::ExecutionError("decimal arithmetic overflow".to_string())
+                            })?);
+                        }
+                    }
                 }
             } else {
                 match sel {
-                    Some(s) => out.extend(s.iter().take(len).map(|&idx| vals[idx as usize] - *c)),
-                    None => out.extend(vals[..len].iter().map(|&x| x - *c)),
+                    Some(s) => {
+                        for &idx in s.iter().take(len) {
+                            out.push(vals[idx as usize].checked_sub(*c).ok_or_else(|| {
+                                EngineError::ExecutionError("decimal arithmetic overflow".to_string())
+                            })?);
+                        }
+                    }
+                    None => {
+                        for &x in &vals[..len] {
+                            out.push(x.checked_sub(*c).ok_or_else(|| {
+                                EngineError::ExecutionError("decimal arithmetic overflow".to_string())
+                            })?);
+                        }
+                    }
                 }
             }
             return Ok(ColumnVector::flat(out_type.clone(), FlatData::Decimal64(out), ValidityMask::all_valid()));
@@ -657,13 +684,37 @@ fn eval_binary(
             let mut out = Vec::with_capacity(len);
             if op == BinaryOp::Add {
                 match sel {
-                    Some(s) => out.extend(s.iter().take(len).map(|&idx| *c + vals[idx as usize])),
-                    None => out.extend(vals[..len].iter().map(|&x| *c + x)),
+                    Some(s) => {
+                        for &idx in s.iter().take(len) {
+                            out.push(c.checked_add(vals[idx as usize]).ok_or_else(|| {
+                                EngineError::ExecutionError("decimal arithmetic overflow".to_string())
+                            })?);
+                        }
+                    }
+                    None => {
+                        for &x in &vals[..len] {
+                            out.push(c.checked_add(x).ok_or_else(|| {
+                                EngineError::ExecutionError("decimal arithmetic overflow".to_string())
+                            })?);
+                        }
+                    }
                 }
             } else {
                 match sel {
-                    Some(s) => out.extend(s.iter().take(len).map(|&idx| *c - vals[idx as usize])),
-                    None => out.extend(vals[..len].iter().map(|&x| *c - x)),
+                    Some(s) => {
+                        for &idx in s.iter().take(len) {
+                            out.push(c.checked_sub(vals[idx as usize]).ok_or_else(|| {
+                                EngineError::ExecutionError("decimal arithmetic overflow".to_string())
+                            })?);
+                        }
+                    }
+                    None => {
+                        for &x in &vals[..len] {
+                            out.push(c.checked_sub(x).ok_or_else(|| {
+                                EngineError::ExecutionError("decimal arithmetic overflow".to_string())
+                            })?);
+                        }
+                    }
                 }
             }
             return Ok(ColumnVector::flat(out_type.clone(), FlatData::Decimal64(out), ValidityMask::all_valid()));
@@ -788,6 +839,18 @@ pub fn eval_binary_scalar(
         op,
         BinaryOp::Eq | BinaryOp::NotEq | BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq
     ) {
+        if let (ScalarValue::Float64(a), ScalarValue::Float64(b)) = (l, r) {
+            let b = match op {
+                BinaryOp::Eq => a == b,
+                BinaryOp::NotEq => a != b,
+                BinaryOp::Lt => a < b,
+                BinaryOp::LtEq => a <= b,
+                BinaryOp::Gt => a > b,
+                BinaryOp::GtEq => a >= b,
+                _ => unreachable!(),
+            };
+            return Ok(ScalarValue::Boolean(b));
+        }
         let Some(ord) = l.partial_cmp_values(r)? else {
             return Ok(ScalarValue::Null);
         };

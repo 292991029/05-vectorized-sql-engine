@@ -49,12 +49,14 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/registry/index
           key: sql-cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+      - name: Run Rust test suite
+        run: cargo test --locked --all-targets
       - name: Build only the SQL CLI
         run: cargo build --locked --release --bin vec-sql
       - name: SQLite quick check
         id: quick
         if: env.DUAL != 'true'
-        run: python lab/run.py --skip-build --verify-only --oracle sqlite --seeds 31 91 --count 8
+        run: python lab/run.py --skip-build --verify-only --oracle sqlite --seeds 31 91 --count 14
       - name: Install the independent reference engine
         if: env.DUAL == 'true'
         run: "python -m pip install --only-binary=:all: --disable-pip-version-check duckdb==2.0.1"

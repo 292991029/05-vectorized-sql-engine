@@ -138,6 +138,9 @@ impl GermanString {
         let l1 = self.len as usize;
         let l2 = other.len as usize;
         if self.is_inline() && other.is_inline() {
+            if l1 <= 4 && l2 <= 4 {
+                return l1.cmp(&l2);
+            }
             return self.payload[..l1.saturating_sub(4)]
                 .cmp(&other.payload[..l2.saturating_sub(4)]);
         }

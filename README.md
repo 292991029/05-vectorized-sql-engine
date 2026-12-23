@@ -15,7 +15,7 @@ python lab/run.py --verify-only --oracle sqlite
 
 需要 Python 3.10+ 和已缓存 Cargo 依赖。默认使用 Python 内置的 SQLite，检测到 DuckDB 时一并对照。生成器只写项目内的测量文件和 HTML，不启动服务。
 
-[差分工作流](./.github/workflows/sql-differential.yml) 对涉及代码的推送和 PR 执行 64 次 SQLite 对照，每周一及手动运行时执行 2,048 次 DuckDB 和 SQLite 联合对照。失败时每个 JSON 自带一条 SQL 的完整输入、预期值和实际值。参见[本地验收与重放指南](./lab/持续集成与重放.md)，也可直接运行下列命令。第一条会重现故意注入的计数偏差并退出 1，第二条重新计算参考值后退出 0。
+[差分工作流](./.github/workflows/sql-differential.yml) 对涉及代码的推送和 PR 执行 `cargo test --locked --all-targets` 及 112 次 SQLite 对照（2 组种子 × 14 类 SQL × 4 种引擎配置），每周一及手动运行时执行 2,048 次 DuckDB 和 SQLite 联合对照。失败时每个 JSON 自带一条 SQL 的完整输入、预期值和实际值。参见[本地验收与重放指南](./lab/持续集成与重放.md)，也可直接运行下列命令。第一条会重现故意注入的计数偏差并退出 1，第二条重新计算参考值后退出 0。
 
 ```powershell
 python lab/replay.py lab/examples/reference-drift.json
@@ -107,7 +107,7 @@ TopN [limit=10, keys=2]   time=0.03ms  in=93  out=10
 4. **OLAP SQL 扩展与工程质量底线**：
    - 支持 **`WITH` CTE**（含链式引用）、常用标量函数（`COALESCE` / `ROUND` / `SUBSTRING` / `LOWER` / `UPPER` / `EXTRACT`）、**`COUNT(DISTINCT ...)`**、基础窗口函数（`ROW_NUMBER` / `RANK` / `DENSE_RANK` / `SUM` / `COUNT` `OVER`）。
    - 非测试 `src/` 代码 **`0` 处 `.unwrap()` / `.expect()`**；
-   - `RUSTFLAGS='-D warnings'` 零警告通过全部 **59 个 Rust 测试**、**6 个 Python 实验室单测**与 **576 次 DuckDB 2.0.1 + SQLite 3.50.4 双参考库差分对照**。
+   - `RUSTFLAGS='-D warnings'` 零警告通过全部 **82 个 Rust 测试**、**7 个 Python 实验室单测**与 **576 次 DuckDB 2.0.1 + SQLite 3.50.4 双参考库差分对照**。
 
 ---
 
@@ -126,7 +126,7 @@ cargo build --offline --release
 # 一次性查询本地 Parquet / CSV（支持 --engine row|vectorized、--threads <n>、--no-opt、--format csv|table）
 .\target\release\vec-sql.exe --register lineitem=data\lineitem.parquet --timer -c "EXPLAIN ANALYZE SELECT SUM(l_extendedprice * l_discount) FROM lineitem WHERE l_shipdate >= DATE '1994-01-01'"
 
-# 复现 600 万行 × 20 列基准压测并重新生成 SVG 图表
+# 复现 Phase 4 宽表裁剪基准（6M × 20 列，60 RowGroups 裁剪 57 个；注意：会覆盖 benchmarks/results.md 与 speedup_chart.svg，不包含第 1 节的 DuckDB SF1 对比表）
 cargo build --offline --release --example bench_wide
 python benchmarks\run_benchmarks.py
 ```

@@ -36,7 +36,9 @@ impl PartialEq for ScalarValue {
             (ScalarValue::Boolean(a), ScalarValue::Boolean(b)) => a == b,
             (ScalarValue::Int32(a), ScalarValue::Int32(b)) => a == b,
             (ScalarValue::Int64(a), ScalarValue::Int64(b)) => a == b,
-            (ScalarValue::Float64(a), ScalarValue::Float64(b)) => a.to_bits() == b.to_bits(),
+            (ScalarValue::Float64(a), ScalarValue::Float64(b)) => {
+                cmp_f64_sql(*a, *b) == Ordering::Equal
+            }
             (
                 ScalarValue::Decimal64 {
                     value: v1,
@@ -337,12 +339,54 @@ impl ScalarValue {
                 ScalarValue::Float64(v),
                 LogicalType::Decimal64 { precision, scale },
             ) => {
+                if !v.is_finite() {
+                    return Err(EngineError::TypeError(format!(
+                        "cannot cast {v} to DECIMAL({precision},{scale})"
+                    )));
+                }
                 let factor = pow10_i128(*scale)? as f64;
-                let rounded = (*v * factor).round() as i128;
-                let value = i64::try_from(rounded).map_err(|_| {
-                    EngineError::TypeError(format!("cannot cast {v} to DECIMAL({precision},{scale})"))
+                let scaled = (*v * factor).round();
+                if !scaled.is_finite() || scaled < (i64::MIN as f64) || scaled > (i64::MAX as f64)
+                {
+                    return Err(EngineError::TypeError(format!(
+                        "cannot cast {v} to DECIMAL({precision},{scale})"
+                    )));
+                }
+                let value = i64::try_from(scaled as i128).map_err(|_| {
+                    EngineError::TypeError(format!(
+                        "cannot cast {v} to DECIMAL({precision},{scale})"
+                    ))
                 })?;
                 Ok(ScalarValue::Decimal64 {
+                    value,
+                    precision: *precision,
+                    scale: *scale,
+                })
+            }
+            (
+                ScalarValue::Float64(v),
+                LogicalType::Decimal128 { precision, scale },
+            ) => {
+                if !v.is_finite() {
+                    return Err(EngineError::TypeError(format!(
+                        "cannot cast {v} to DECIMAL({precision},{scale})"
+                    )));
+                }
+                let factor = pow10_i128(*scale)? as f64;
+                let scaled = (*v * factor).round();
+                let limit = pow10_i128(*precision)?;
+                if !scaled.is_finite() || scaled.abs() >= (limit as f64) {
+                    return Err(EngineError::TypeError(format!(
+                        "cannot cast {v} to DECIMAL({precision},{scale})"
+                    )));
+                }
+                let value = scaled as i128;
+                if value >= limit || value <= -limit {
+                    return Err(EngineError::TypeError(format!(
+                        "cannot cast {v} to DECIMAL({precision},{scale})"
+                    )));
+                }
+                Ok(ScalarValue::Decimal128 {
                     value,
                     precision: *precision,
                     scale: *scale,
@@ -377,6 +421,18 @@ impl ScalarValue {
                 let (v, _, fs) = parse_decimal_str(s)?;
                 let scaled = rescale_decimal(v, fs, *scale)?;
                 Ok(ScalarValue::Decimal64 {
+                    value: scaled,
+                    precision: *precision,
+                    scale: *scale,
+                })
+            }
+            (
+                ScalarValue::Utf8(s),
+                LogicalType::Decimal128 { precision, scale },
+            ) => {
+                let (v, _, fs) = parse_decimal_str(s)?;
+                let scaled = rescale_decimal128(i128::from(v), fs, *scale)?;
+                Ok(ScalarValue::Decimal128 {
                     value: scaled,
                     precision: *precision,
                     scale: *scale,

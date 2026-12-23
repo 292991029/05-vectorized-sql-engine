@@ -12,11 +12,15 @@ pub fn push_predicates(plan: LogicalPlan) -> LogicalPlan {
     push_with_preds(plan, Vec::new())
 }
 
-fn push_with_preds(plan: LogicalPlan, mut incoming: Vec<BoundExpr>) -> LogicalPlan {
+fn push_with_preds(plan: LogicalPlan, incoming: Vec<BoundExpr>) -> LogicalPlan {
     match plan {
         LogicalPlan::Filter { predicate, input } => {
-            split_conjunction(predicate, &mut incoming);
-            push_with_preds(*input, incoming)
+            // Preserve original evaluation order: inner filter conjuncts run before outer ones
+            // (e.g. `WHERE x != 0` inside a subquery guards `10 / x > 1` in the outer query).
+            let mut combined = Vec::new();
+            split_conjunction(predicate, &mut combined);
+            combined.extend(incoming);
+            push_with_preds(*input, combined)
         }
         empty @ LogicalPlan::EmptyRelation { .. } => wrap_filter(empty, incoming),
         LogicalPlan::Scan {
