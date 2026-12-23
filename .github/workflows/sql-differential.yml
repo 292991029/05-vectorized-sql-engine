@@ -1,0 +1,74 @@
+name: SQL differential
+
+on:
+  push:
+    paths:
+      - "src/**"
+      - "tests/**"
+      - "lab/*.py"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/sql-differential.yml"
+  pull_request:
+    paths:
+      - "src/**"
+      - "tests/**"
+      - "lab/*.py"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/sql-differential.yml"
+  schedule:
+    - cron: "23 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sql-diff-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      PYTHONUTF8: "1"
+      DUAL: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Cache Cargo downloads
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+          key: sql-cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+      - name: Build only the SQL CLI
+        run: cargo build --locked --release --bin vec-sql
+      - name: SQLite quick check
+        id: quick
+        if: env.DUAL != 'true'
+        run: python lab/run.py --skip-build --verify-only --oracle sqlite --seeds 31 91 --count 8
+      - name: Install the independent reference engine
+        if: env.DUAL == 'true'
+        run: "python -m pip install --only-binary=:all: --disable-pip-version-check duckdb==2.0.1"
+      - name: DuckDB and SQLite extended check
+        id: extended
+        if: env.DUAL == 'true'
+        run: python lab/run.py --skip-build --verify-only --oracle both --seeds 31 91 2026 4096 --count 64
+      - name: Check the lab and isolated failure replay
+        run: python -B -m unittest discover -s lab -v
+      - name: Upload replayable failures
+        if: failure() && (steps.quick.outcome == 'failure' || steps.extended.outcome == 'failure')
+        uses: actions/upload-artifact@v4
+        with:
+          name: sql-failures-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/lab/diff/
+          if-no-files-found: warn
+          retention-days: 14

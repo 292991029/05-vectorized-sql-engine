@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<title>SQL 优化实验室 · vec-sql</title>
+<style>
+:root{--ink:#183637;--muted:#587070;--line:#d7e1df;--paper:#f3f6f4;--teal:#006e61;--mint:#e0f3eb;--orange:#aa581f;--dark:#102e30;--mono:Consolas,"SFMono-Regular",monospace}
+*{box-sizing:border-box}body{margin:0;font:14px/1.55 system-ui,"Microsoft YaHei",sans-serif;background:var(--paper);color:var(--ink)}
+button,select{font:inherit;color:inherit;cursor:pointer}button{background:none;border:none;padding:0}button:focus-visible,summary:focus-visible,select:focus-visible{outline:3px solid #d8812c;outline-offset:3px}
+[hidden]{display:none!important}h1,h2,h3,p,pre{margin:0}small,.muted{color:var(--muted);font-size:12px}code,pre,.num{font-family:var(--mono);font-variant-numeric:tabular-nums}
+pre{font-size:13px;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.65}strong,b{font-weight:650}
+.wrap{width:min(1340px,94%);margin:auto}.flex,.spread{display:flex;align-items:center;gap:12px}.spread{justify-content:space-between}
+header{background:white;border-bottom:1px solid var(--line)}header .wrap{min-height:64px}.logo{font:700 21px var(--mono);letter-spacing:-1px}.logo svg{width:32px;height:32px}
+nav{display:flex;gap:26px;margin-left:30px}nav button{height:64px;border-bottom:3px solid transparent;color:var(--muted);font-weight:600;padding:2px 5px 0}
+nav button[aria-pressed=true]{color:var(--teal);border-color:var(--teal)}.chip{background:var(--mint);color:var(--teal);font-size:12px;padding:4px 9px;border-radius:6px;font-weight:600;white-space:nowrap}.bad{background:#fff0e5!important;color:#9e4011!important}
+main{padding:24px 0 36px}h1{font-size:clamp(24px,3vw,32px);letter-spacing:-1px;line-height:1.2}h2{font-size:17px}h3{font-size:14px}.intro{margin:0 0 18px;align-items:end}.intro p{margin-top:7px;font-size:13px;color:var(--muted)}
+.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin-bottom:18px}.card,.panel{background:white;border:1px solid var(--line);border-radius:13px;min-width:0}
+.card{padding:15px 17px;text-align:left;display:flex;gap:14px;align-items:center}.card .icon{border-radius:8px;display:grid;place-items:center;width:39px;height:39px;background:var(--paper);font:600 16px var(--mono);color:var(--muted);flex-shrink:0}
+.card[aria-pressed=true]{background:#e9f6ef;border-color:#288476;box-shadow:inset 0 0 0 1px #288476}
+.card[aria-pressed=true] .icon{background:var(--teal);color:white}.card:hover{border-color:var(--teal)}.card strong{font-size:15px}.card small{display:block;margin-top:2px}
+.layout{display:grid;grid-template-columns:minmax(272px,26%) minmax(0,1fr);gap:18px;align-items:start}.stack{display:grid;gap:15px;min-width:0}
+.pad{padding:19px}.panel>.head{padding:14px 18px;border-bottom:1px solid var(--line)}.link{font-size:12px;color:var(--teal);font-weight:600}.link:hover{text-decoration:underline}
+.segment{display:flex;gap:4px;border-radius:9px;background:#ebf0ee;padding:4px}.segment button{font-size:13px;color:#45605e;border-radius:6px;padding:6px 10px;font-weight:600;flex:1;white-space:nowrap}
+.segment button:hover{color:var(--teal)}.segment button[aria-pressed=true]{background:white;box-shadow:0 1px 4px #122e321c;color:#005f52}
+.segment.fit{width:100%;margin:13px 0 6px}.segment.fit button{padding:8px 4px}.switch{display:flex;text-align:left;width:100%;align-items:center;justify-content:space-between;gap:10px;padding:12px 0;border-bottom:1px solid #e7edeb}
+.switch small{display:block;margin-top:2px}.knob{background:#a9b9b7;width:34px;height:20px;border-radius:20px;flex:none;padding:3px}.knob:after{content:"";display:block;background:white;border-radius:50%;width:14px;height:14px}
+.switch[aria-checked=true] .knob{background:var(--teal)}.switch[aria-checked=true] .knob:after{margin-left:auto}.hint{font-size:13px;color:#365f5c;line-height:1.7;margin-top:14px}
+.sql{background:var(--dark);border-color:var(--dark);color:#f0f5ef;overflow:hidden}.sql .head{border-color:#375553}.sql pre{padding:14px 18px;color:#ecf6f0;font-size:13px}.sql .kw{color:#7ce0c0}.sql small{color:#a7cec5;display:block;padding:0 18px 17px}.sql .link{color:#8ce7cd}
+.kpis{display:grid;grid-template-columns:repeat(3,1fr);gap:0}.kpis>div{padding:16px 21px;min-width:0}.kpis>div+div{border-left:1px solid var(--line)}
+.kpis b{display:block;font:600 clamp(22px,2.3vw,31px)/1.2 var(--mono);letter-spacing:-1px;margin:6px 0;color:var(--ink)}.kpis .accent b{color:var(--teal)}
+.kpis p{font-size:13px;color:var(--muted)}.kpis small{display:block}.bars{border-top:1px solid var(--line);padding:13px 21px;display:grid;gap:9px}
+.bar{display:grid;grid-template-columns:minmax(7em,125px) minmax(40px,1fr) 80px;align-items:center;gap:12px;font-size:12px}
+.track{background:#edf2ef;height:10px;border-radius:5px;overflow:hidden}.track i{display:block;height:100%;background:#91a5a6;border-radius:5px;min-width:2px}.bar+.bar i{background:#0b8e76}.bar .num{text-align:right}
+.plan-grid{display:grid;grid-template-columns:1fr 1fr}.plan{padding:16px;min-width:0}.plan+.plan{border-left:1px solid var(--line);background:#fbfdfb;border-radius:0 0 12px 0}.plan h3{margin-bottom:12px}.plan h3 small{font-weight:400}
+.tree,.tree ul{list-style:none;padding:0;margin:0}.tree ul{margin-left:11px;padding-left:12px}.tree li{position:relative}.tree ul>li{padding-top:7px}.tree ul>li:before{content:"";position:absolute;left:-12px;top:0;width:11px;height:31px;border-left:1px solid #adc5bf;border-bottom:1px solid #adc5bf;border-radius:0 0 0 7px}.tree ul>li:not(:last-child):after{content:"";position:absolute;left:-12px;top:0;bottom:0;border-left:1px solid #adc5bf}
+details summary{cursor:pointer}summary::marker{color:#698b84}.node{border-radius:8px;border:1px solid var(--line);background:white;overflow:hidden}.node[open]{border-color:#6aa095}
+.node summary{display:block;padding:8px 11px;background:linear-gradient(to right,#e6f4ee var(--pct),#fff var(--pct))}.node summary:hover{box-shadow:inset 0 0 0 1px #84b8ab;border-radius:7px}
+.node .name{font:600 13px var(--mono);overflow-wrap:anywhere}.node .spread{gap:5px}.node .time{font:12px var(--mono);white-space:nowrap}.node .count{font:12px var(--mono);color:#4b6463;margin-top:4px}.node pre{font-size:12px;padding:8px 11px;border-top:1px dotted var(--line)}
+.node .count:after{content:"＋";float:right;font-weight:bold;color:var(--teal)}.node[open] .count:after{content:"−"}.node .rg{font:12px system-ui;color:var(--teal)}
+.node .name:before{content:"";display:inline-block;border-radius:2px;background:#358478;width:7px;height:7px;margin-right:6px}.base .node .name:before{background:#839797}.base .node summary{background:linear-gradient(to right,#ebefef var(--pct),#fff var(--pct))}
+.foot{padding:12px 18px;border-top:1px solid var(--line);font-size:12px;color:var(--muted)}.note{line-height:1.8}.note summary{font-weight:600}.note p,.note pre{margin-top:8px;font-size:13px;color:var(--muted)}
+table{border-collapse:collapse;width:100%;font-size:13px;font-variant-numeric:tabular-nums}th,td{padding:9px 11px;text-align:left;border-bottom:1px solid var(--line);white-space:nowrap}th{color:#4a6964;background:#f1f6f4;font-size:12px}td{font-family:var(--mono)}.scroll{overflow:auto}.logical{font-size:12px;background:var(--paper);padding:12px;border-radius:8px}
+#diff .layout{grid-template-columns:320px minmax(0,1fr);margin-top:16px}.category{display:flex;align-items:center;justify-content:space-between;padding:11px 12px;border-radius:7px;width:100%;margin-top:4px}.category:hover,.category[aria-pressed=true]{background:var(--mint);color:var(--teal)}
+select{padding:6px 9px;background:white;border:1px solid var(--line);border-radius:6px}.case-list{max-height:520px;overflow:auto;padding:0 18px}.case-list details{padding:13px 0;border-bottom:1px solid var(--line)}.case-list summary span{display:inline-flex;justify-content:space-between;gap:15px;width:calc(100% - 22px)}.case-list pre{padding:12px;background:#f0f5f2;border-radius:7px;margin:10px 0}.case-list code{font-size:12px;overflow-wrap:anywhere}
+footer{font-size:12px;color:#617877;padding:18px 0 0}.aside-small{margin-top:8px;display:block}
+@media(max-width:1050px){.wrap{width:96%}.layout{grid-template-columns:250px minmax(0,1fr);gap:12px}.pad,.plan{padding:13px}.tree ul{margin-left:4px;padding-left:12px}.card{padding:11px;gap:9px}.kpis>div{padding:13px}.node .name{font-size:12px}.node .spread{flex-wrap:wrap}}
+@media(max-width:860px){.layout,#diff .layout{grid-template-columns:1fr}.controls{grid-template-columns:1fr 1fr;align-items:start}.wrap{width:94%}.cards{gap:6px}.card .icon,header small,.stamp{display:none}.card strong{font-size:13px}.card small{font-size:11px}.card{justify-content:center}.intro{margin-bottom:14px}nav{gap:12px;margin-left:14px}}
+@media(max-width:620px){.plan-grid,.controls{grid-template-columns:1fr}.plan+.plan{border-left:0;border-top:1px solid var(--line)}.intro,.head.spread{align-items:flex-start;flex-direction:column}.kpis>div{padding:11px}.kpis b{font-size:20px}.kpis p,.kpis small{font-size:11px}.cards .card{padding:10px 7px}.logo{font-size:16px;gap:6px}.logo svg{width:24px}.bars{padding:12px}.bar{gap:6px;grid-template-columns:83px minmax(30px,1fr) 70px}.stamp,header .chip{display:none}nav{margin-left:5px;gap:5px}nav button{font-size:13px}.case-list summary span{font-size:12px;gap:4px}.segment button{font-size:12px}h1{font-size:25px}.card small{display:none}footer{flex-wrap:wrap}}
+</style>
+</head>
+<body>
+<header><div class="wrap spread">
+<div class="flex"><div class="logo flex"><svg viewBox="0 0 34 34" aria-hidden="true"><rect width="34" height="34" rx="9" fill="#006e61"/><g fill="none" stroke="#eafff4" stroke-width="2.4" stroke-linecap="round"><path d="M8 8v9h18V8M17 17v9"/></g><g fill="#b4efc8"><circle cx="8" cy="8" r="3"/><circle cx="26" cy="8" r="3"/><circle cx="17" cy="26" r="3"/></g></svg>vec-sql</div>
+<nav aria-label="页面"><button id="labTab" aria-pressed="true">计划对照</button><button id="diffTab" aria-pressed="false">自动差分</button></nav></div>
+<div class="flex"><small id="timestamp"></small><span class="chip">本地实测 · 离线快照</span></div>
+</div></header>
+<main class="wrap">
+<section id="lab">
+<div class="intro spread"><div><h1>SQL 优化实验室</h1><p>切换执行方式与优化规则，对照同一条查询的耗时、执行计划和结果。</p></div><span id="total" class="chip"></span></div>
+<div id="samples" class="cards" aria-label="查询样例"></div>
+<div class="layout">
+<aside class="controls stack">
+<section class="panel pad"><div class="spread"><h2>实验设置</h2><button id="reset" class="link">恢复默认</button></div>
+<div class="segment fit" id="engines" aria-label="执行方式"></div>
+<small class="aside-small" id="engine-note"></small>
+<div id="flags"></div><p class="hint" id="hint"></p></section>
+<section class="panel sql"><div class="head spread"><h3>当前 SQL</h3><button id="copy" class="link">复制 SQL</button></div><pre id="query"></pre><small id="source"></small></section>
+<details class="panel pad note"><summary>本机复测命令</summary><p>在项目根目录运行，重新生成全部实测数据与此页面。</p><pre>python lab/run.py</pre><p>复现当前配置的执行计划</p><pre id="command"></pre></details>
+</aside>
+<div class="stack">
+<section class="panel" id="metrics" aria-live="polite"></section>
+<section class="panel"><div class="head spread"><h2>执行对照</h2><div id="views" class="segment" aria-label="对照内容"></div></div>
+<div class="plan-grid" id="plans"></div><div id="legend" class="foot"></div></section>
+<details class="panel pad note"><summary>测量口径与本次样本</summary><div id="notes"></div></details>
+</div>
+</div>
+</section>
+<section id="diff" hidden>
+<div class="intro"><h1>自动差分验证</h1><p>使用相同输入和有确定顺序的查询，对照独立数据库与四种引擎配置的列名、结果行和 NULL。</p></div>
+<div id="totals" class="panel kpis"></div>
+<div class="layout"><section class="panel pad"><h2>按查询类型筛选</h2><div id="categories"></div><p class="hint" id="oracles"></p></section>
+<div class="stack"><section class="panel"><div class="head spread"><h2 id="case-title">可复现用例</h2><div class="flex"><label for="seed">数据种子</label><select id="seed"></select></div></div><div id="cases" class="case-list"></div></section>
+<div class="panel pad note"><h3>验证范围</h3><p>固定种子生成小表与查询参数。每条 SQL 在逐行、向量化两种引擎中分别关闭与开启优化。每个参考库独立比较四次。涵盖整数、文本和 NULL，未验证浮点容差或全部 SQL 方言。</p><p>展开任一用例可查看原文和复现命令。命令在项目根目录执行，页面本身不会发起本地查询。</p></div>
+</div></div>
+</section>
+<footer class="spread"><span>vec-sql · Rust 列式查询引擎</span><span>页面只展示预先执行的测量值，切换选项不会重新运行 SQL。</span></footer>
+</main>
+<script id="data" type="application/json">__LAB_DATA__</script>
+<script>
+"use strict";
+const $=id=>document.getElementById(id), db=JSON.parse($("data").textContent), diff=db.diff;
+const esc=s=>String(s).replaceAll("&","&amp;").replaceAll("<","&lt;").replaceAll(">","&gt;").replaceAll('"',"&quot;");
+const fmt=n=>n.toLocaleString("en-US"), ms=n=>(n/1e6).toFixed(n<1e6?4:2), name={row:"逐行",vectorized:"向量化",parallel:"并行"};
+const labels={predicate:["谓词下推","同时启用常量折叠与连接重排"],projection:["列裁剪","仅从扫描层读取所需列"],topn:["TopN 融合","合并排序与 LIMIT"]};
+const pressed=b=>String(Boolean(b)), get=()=>db.examples[state.example];
+const state={example:0,engine:"parallel",flags:3,view:0,category:"",seed:""};
+const allRuns=db.examples.flatMap(e=>e.runs), good=allRuns.filter(r=>r.matches).length;
+$("timestamp").textContent=db.time.replace("T"," ").slice(0,16)+" · "+db.system;
+$("total").textContent=good+" / "+allRuns.length+" 组配置结果一致";
+$("total").classList.toggle("bad",good!==allRuns.length);
+function showPage(other){
+ $("lab").hidden=other;$("diff").hidden=!other;
+ $("labTab").setAttribute("aria-pressed",pressed(!other));$("diffTab").setAttribute("aria-pressed",pressed(other));
+ if(other)renderDiff();
+}
+$("labTab").onclick=()=>showPage(false);$("diffTab").onclick=()=>showPage(true);
+function choose(i){state.example=i;state.engine=get().parallel?"parallel":"vectorized";state.flags=2**get().keys.length-1;state.view=0;render()}
+$("reset").onclick=()=>choose(state.example);
+$("copy").onclick=async()=>{
+ const old=get().sql;
+ try{await navigator.clipboard.writeText(old);$("copy").textContent="已复制"}
+ catch{const sel=window.getSelection();sel.selectAllChildren($("query"));$("copy").textContent="已选中，按 Ctrl+C"}
+ setTimeout(()=>$("copy").textContent="复制 SQL",2000)
+};
+function nodeTree(nodes){
+ const max=Math.max(1,...nodes.map(n=>n.elapsed_ns));
+ let index=0;
+ function branch(depth){
+   let text="<ul"+(depth?"":' class="tree"')+">";
+   while(index<nodes.length&&nodes[index].depth===depth){
+     const n=nodes[index++], counts=n.input===null?"输出 "+fmt(n.output)+" 行":fmt(n.input)+" → "+fmt(n.output)+" 行";
+     text+='<li><details class="node" style="--pct:'+100*n.elapsed_ns/max+'%"><summary><span class="spread"><span class="name">'+esc(n.name)+'</span><span class="time">'+ms(n.elapsed_ns)+' ms</span></span><div class="count">'+counts+'</div>';
+     if(n.groups)text+='<div class="rg">跳过 '+n.pruned+' / '+n.groups+' 行组</div>';
+     text+='</summary><pre>'+esc(n.detail)+'</pre></details>';
+     if(index<nodes.length&&nodes[index].depth>depth)text+=branch(depth+1);
+     text+='</li>';
+   }
+   return text+"</ul>";
+ }
+ return branch(0);
+}
+function rows(r){
+ const cells=r.rows.map(row=>"<tr>"+row.map(c=>"<td>"+(c===null?"<em>NULL</em>":esc(c))+"</td>").join("")+"</tr>").join("");
+ return '<div class="scroll"><table><thead><tr>'+r.columns.map((c,i)=>"<th>"+esc(c)+(r.types?"<br><small>"+esc(r.types[i])+"</small>":"")+"</th>").join("")+'</tr></thead><tbody>'+cells+'</tbody></table></div>';
+}
+function panel(r,baseline){
+ const title=baseline?"基线 · 逐行，无优化":"当前 · "+name[r.execution]+"，"+r.workers+" 线程";
+ return '<div class="plan '+(baseline?"base":"")+'"><h3 class="spread"><span>'+title+'</span><small>'+r.rows.length+' 行结果</small></h3>'+
+ (state.view===0?nodeTree(r.nodes):state.view===1?'<pre class="logical">'+esc(r.logical)+'</pre>':rows(r))+"</div>";
+}
+function render(){
+ const ex=get(),base=ex.runs[0],r=ex.runs.find(v=>v.execution===state.engine&&v.flags===state.flags);
+ $("samples").innerHTML=db.examples.map((s,i)=>'<button class="card" data-example="'+i+'" aria-pressed="'+pressed(i===state.example)+'"><span class="icon">0'+(i+1)+'</span><span><strong>'+esc(s.title)+'</strong><small>'+esc(s.tag)+'</small></span></button>').join("");
+ $("engines").innerHTML=Object.entries(name).filter(([k])=>k!=="parallel"||ex.parallel).map(([k,v])=>'<button data-engine="'+k+'" aria-pressed="'+pressed(k===state.engine)+'">'+v+'</button>').join("");
+ $("engine-note").textContent=ex.parallel?"并行模式实测使用 4 个工作线程。":"当前查询不走多行组并行聚合。";
+ $("flags").innerHTML=ex.keys.map((key,i)=>'<button class="switch" role="switch" aria-checked="'+pressed(state.flags&(1<<i))+'" data-flag="'+i+'"><span><strong>'+labels[key][0]+'</strong><small>'+labels[key][1]+'</small></span><span class="knob"></span></button>').join("");
+ $("hint").textContent=ex.hint;
+ $("query").innerHTML=esc(ex.sql).replace(/\b(SELECT|COUNT|SUM|FROM|JOIN|ON|WHERE|AND|GROUP BY|ORDER BY|DATE|ASC|DESC|LIMIT|AS)\b/g,'<span class="kw">$1</span>');
+ $("source").textContent=ex.source;
+ const tables=state.example===2?"--register orders=target/lab/orders.csv --register stores=target/lab/stores.csv":"--register wide=target/lab/wide.parquet";
+ $("command").textContent='.\\target\\release\\vec-sql.exe '+tables+' --engine '+(r.execution==="row"?"row":"vectorized")+' --passes '+(r.passes.join(",")||"none")+' --threads '+r.threads_requested+' --profile-json -c "'+ex.sql.replaceAll("\n"," ")+'"';
+ const ratio=base.median_ns/Math.max(1,r.median_ns),max=Math.max(r.median_ns,base.median_ns,1);
+ const scans=r.nodes.filter(n=>n.name.endsWith("Scan")),read=scans.reduce((a,n)=>a+n.output,0),skips=scans.reduce((a,n)=>a+(n.pruned||0),0);
+ const bar=(text,v)=>'<div class="bar"><span>'+text+'</span><div class="track"><i style="width:'+v/max*100+'%"></i></div><span class="num">'+ms(v)+' ms</span></div>';
+ $("metrics").innerHTML='<div class="kpis"><div><p>当前耗时中位数</p><b>'+ms(r.median_ns)+' ms</b><small>预热后计时 '+db.repeat+' 次</small></div><div class="accent"><p>基线耗时 ÷ 当前耗时</p><b>'+ratio.toFixed(2)+'×</b><small>'+(ratio===1?"耗时相同":ratio>1?"当前用时更短":"当前用时更长")+'</small></div><div><p>扫描输出行数</p><b>'+fmt(read)+'</b><small>'+(skips?"已跳过 "+skips+" 个行组":scans.length+" 个扫描算子")+'</small></div></div><div class="bars">'+bar("基线 · 逐行",base.median_ns)+bar("当前 · "+name[r.execution],r.median_ns)+'</div>';
+ $("views").innerHTML=["算子树","逻辑计划","结果行"].map((v,i)=>'<button data-view="'+i+'" aria-pressed="'+pressed(i===state.view)+'">'+v+'</button>').join("");
+ $("plans").innerHTML=panel(base,true)+panel(r,false);
+ const note=["展开算子查看细节。色条相对于各树最慢算子。算子另行计时，并行按线程累加，不能与总耗时相加。","这是优化后的逻辑计划。执行方式和实际线程数见算子树。","逐列比较列名、类型、行顺序、值及 NULL。"][state.view];
+ $("legend").innerHTML='<span class="chip '+(r.matches?"":"bad")+'">'+(r.matches?(ex.reference?"✓ 基线与 DuckDB 均一致":"✓ 基线一致"):"结果有差异")+'</span>　'+note+
+ (state.view===2&&ex.reference?'<details style="margin-top:12px"><summary>展开 DuckDB 对照结果 · 比较列名和有序的行值</summary>'+rows(ex.reference)+'</details>':"");
+ $("notes").innerHTML='<p>总耗时包括 SQL 解析、绑定、规划和执行，不含进程启动、表注册及 JSON 序列化。每组预热一次。各配置在不同时间运行，单机数值受缓存和后台负载影响。</p><p>算子时间取额外一次带计数器的执行。逐行时间扣除直接子节点耗时，包含逐行计数开销。并行扫描、过滤与聚合累计所有线程的时间，Finalize 合并结果投影与排序。逐行引擎读取全部行组。</p><pre>基线 / ms   '+base.samples_ns.map(ms).join("  ")+'\n当前 / ms   '+r.samples_ns.map(ms).join("  ")+'</pre>';
+}
+function renderDiff(){
+ const names=Object.keys(diff.versions);
+ $("totals").innerHTML='<div><p>生成的 SQL 用例</p><b>'+diff.cases.length+'</b><small>'+diff.seeds.length+' 个固定种子</small></div><div><p>独立对照次数</p><b>'+fmt(diff.checks)+'</b><small>4 种配置 × '+names.length+' 个参考库</small></div><div class="'+(diff.failed?"bad":"accent")+'"><p>差异或执行错误</p><b>'+diff.failed+'</b><small>通过 '+fmt(diff.checks-diff.failed)+' 次</small></div>';
+ $("oracles").textContent="参考库　"+names.map(n=>n+" "+diff.versions[n]).join(" / ");
+ $("seed").innerHTML='<option value="">全部</option>'+diff.seeds.map(s=>'<option value="'+s+'">'+s+'</option>').join("");
+ $("seed").value=state.seed;
+ const entries=diff.cases.filter(c=>!state.seed||String(c.seed)===state.seed);
+ $("categories").innerHTML=["",...Object.keys(diff.categories)].map(k=>'<button class="category" data-category="'+esc(k)+'" aria-pressed="'+pressed(state.category===k)+'">'+(esc(k)||"全部类型")+'<span class="num">'+entries.filter(c=>!k||c.kind===k).length+'</span></button>').join("");
+ const selected=entries.filter(c=>!state.category||c.kind===state.category);
+ $("case-title").textContent="可复现用例 · "+selected.length;
+ $("cases").innerHTML=selected.map(c=>'<details><summary><span><b>'+esc(c.kind)+'　<small>#'+c.seed+' / '+c.index+'</small></b><span class="chip '+(c.failed?"bad":"")+'">'+(c.checks-c.failed)+' / '+c.checks+' 通过</span></span></summary><pre>'+esc(c.sql)+'</pre><code>python lab/run.py --oracle '+(names.length===2?"both":names[0])+' --case '+c.seed+':'+c.index+'</code></details>').join("");
+ $("cases").scrollTop=0;
+}
+$("seed").onchange=e=>{state.seed=e.target.value;renderDiff()};
+document.addEventListener("click",e=>{
+ const btn=e.target.closest("button");if(!btn)return;
+ const d=btn.dataset;
+ if(d.example!==undefined)choose(Number(d.example));
+ else if(d.engine!==undefined){state.engine=d.engine;render()}
+ else if(d.flag!==undefined){state.flags^=1<<Number(d.flag);render()}
+ else if(d.view!==undefined){state.view=Number(d.view);render()}
+ else if(d.category!==undefined){state.category=d.category;renderDiff()}
+ else return;
+ const attr=Object.keys(d)[0];
+ document.querySelector('[data-'+attr+'="'+CSS.escape(d[attr])+'"]')?.focus({preventScroll:true});
+});
+render();
+</script>
+</body></html>

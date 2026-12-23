@@ -2,6 +2,26 @@
 
 > 从零使用 **Stable Rust (Edition 2024)** 手写的嵌入式列式 OLAP SQL 查询引擎，打通 **SQL Lexer/Pratt Parser → Binder/Catalog → RBO 优化器 → 列式向量化 + AVX2 SIMD + Morsel-Driven 并行执行引擎** 全链路，无 `arrow-rs`、无 `sqlparser-rs`、无 C/C++ 原生构建依赖。
 
+## SQL 优化实验室
+
+双击 [SQL优化实验室.html](./SQL优化实验室.html)，即可离线对照同一条 SQL 的逐行、向量化和并行执行计划。先在「按区域汇总折扣」里切换谓词下推，观察扫描输出从 120,000 行降到 25,000 行，再展开算子查看过滤条件与实际耗时。切换到「结果行」可核对 DuckDB 给出的参考值。
+
+随附快照包含 **3 个样例、44 组真实执行配置**。另有 72 条固定种子 SQL，分别在四种引擎配置下与 DuckDB 和 SQLite 比较，共 576 次对照，未发现差异。页面只切换已有测量值。重跑以下命令可生成新的快照，详细口径和失败复现方法见 [实验室说明](./lab/README.md)。
+
+```powershell
+python lab/run.py
+python lab/run.py --verify-only --oracle sqlite
+```
+
+需要 Python 3.10+ 和已缓存 Cargo 依赖。默认使用 Python 内置的 SQLite，检测到 DuckDB 时一并对照。生成器只写项目内的测量文件和 HTML，不启动服务。
+
+[差分工作流](./.github/workflows/sql-differential.yml) 对涉及代码的推送和 PR 执行 64 次 SQLite 对照，每周一及手动运行时执行 2,048 次 DuckDB 和 SQLite 联合对照。失败时每个 JSON 自带一条 SQL 的完整输入、预期值和实际值。参见[本地验收与重放指南](./lab/持续集成与重放.md)，也可直接运行下列命令。第一条会重现故意注入的计数偏差并退出 1，第二条重新计算参考值后退出 0。
+
+```powershell
+python lab/replay.py lab/examples/reference-drift.json
+python lab/replay.py lab/examples/reference-drift.json --fresh-oracle
+```
+
 ![6M-row Benchmark Speedup Chart](./benchmarks/speedup_chart.svg)
 
 ---
@@ -80,13 +100,13 @@ TopN [limit=10, keys=2]   time=0.03ms  in=93  out=10
    - 原生 `Decimal64` / `Decimal128` 防溢出定点数与 Howard Hinnant 纯整数 `Date32` + 日历感知 `Interval`（`1996-02-29 + 1 YEAR = 1997-02-28`）。
 2. **低层 Parquet v60 直解与零拷贝 CSV（`src/storage/`）**：
    - `parquet = { version = "60", default-features = false, features = ["snap"] }` 直接通过 `ColumnReader` 解码进自研 `ColumnVector`，支持 RowGroup Min/Max 三态统计裁剪。
-   - 4MB 缓冲 CSV Scanner 支持 `\n`/`\r\n`、RFC-4180 引号转义与前 1,000 行 Schema 自动推断。
+   - 4MB 缓冲 CSV Scanner 支持 `\n`/`\r\n` 和 RFC-4180 引号转义。前 1,000 行用于推断列类型。若样本含 Decimal64 列，注册表或直接打开文件时会继续读取余下记录，在执行查询前确定全列的小数位数。无此类列的文件仍只采样。
 3. **Stable Rust AVX2 SIMD 运行时分发（`src/execution/simd/`）**：
    - 基于 `std::arch::x86_64` 与 `is_x86_feature_detected!("avx2")` 缓存分发，无须 Nightly `std::simd`。
    - `unsafe` 严格隔离在 `src/execution/simd/` 内，全部配有 `// SAFETY:` 论证及标量等价对拍单测（覆盖 `NaN`、`-0.0`、`MIN/MAX` 与 16 种非对齐长度）。
 4. **工程质量底线**：
    - 非测试 `src/` 代码 **`0` 处 `.unwrap()` / `.expect()`**；
-   - `RUSTFLAGS='-D warnings'` 零警告通过全部 **34 个测试**（单元测试 + Phase 1–4 端到端 / TPC-H Q1·Q3·Q6 / 优化器 / 多线程一致性对拍测试）。
+   - `RUSTFLAGS='-D warnings'` 零警告通过全部 **50 个 Rust 测试**，涵盖单元测试、TPC-H Q1·Q3·Q6、优化器、多线程一致性、[查询回归](./tests/query_regressions.rs)及[实验室输出](./tests/lab_profile.rs)。实验室另有 6 个 Python 测试。
 
 ---
 
@@ -114,6 +134,8 @@ python benchmarks\run_benchmarks.py
 
 ## 设计文档与资料
 
+- [修复与建议](./修复与建议.md) 记录 CSV 精度、去重排序、条件表达式与右连接的复现方式及验证结果。
 - [01-pre-research.md](./docs/01-pre-research.md)：技术预研报告与架构决策记录（ADR-001 ~ ADR-007）
 - [02-specification.md](./docs/02-specification.md)：系统架构、内存布局、SQL 语义与工程规范
+- [03-future-roadmap.md](./docs/03-future-roadmap.md)：当前状态客观评估、已知边界与后续开发建议路线图
 - [benchmarks/results.md](./benchmarks/results.md)：600 万行基准测试原始数据与 `EXPLAIN ANALYZE` 实测
