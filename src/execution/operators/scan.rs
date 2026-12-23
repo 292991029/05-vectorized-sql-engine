@@ -59,7 +59,16 @@ impl PhysicalOperator for ScanOperator {
             let f: Vec<String> = self
                 .filters
                 .iter()
-                .map(|tf| format!("c{} {} {}", tf.col_idx, tf.op.symbol(), tf.value.format_display()))
+                .map(|tf| {
+                    let col_name = self
+                        .source
+                        .schema()
+                        .columns
+                        .get(tf.col_idx)
+                        .map(|c| c.name.as_str())
+                        .unwrap_or("?");
+                    format!("{col_name} {} {}", tf.op.symbol(), tf.value.format_display())
+                })
                 .collect();
             s.push_str(&format!(", pushdown=[{}]", f.join(", ")));
         }

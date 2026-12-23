@@ -29,7 +29,7 @@ impl PhysicalOperator for VectorizedFilter {
     }
 
     fn detail(&self) -> String {
-        format!("{:?}", self.predicate)
+        crate::planner::explain::format_bound_expr(&self.predicate)
     }
 
     fn schema(&self) -> &Schema {

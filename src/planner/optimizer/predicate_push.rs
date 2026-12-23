@@ -131,15 +131,18 @@ fn push_with_preds(plan: LogicalPlan, mut incoming: Vec<BoundExpr>) -> LogicalPl
             schema,
             input,
         } => {
-            // Keep incoming predicates above Projection if they reference computed expressions;
-            // push pure column-passthrough predicates down? Keep simple and exact here:
-            let new_input = push_with_preds(*input, Vec::new());
-            let proj = LogicalPlan::Projection {
+            // Substitute column references through pure scalar projections so subquery filters
+            // push all the way down to Scan / Parquet RowGroup pruning!
+            let pushed: Vec<BoundExpr> = incoming
+                .iter()
+                .map(|p| substitute_columns(p, &exprs))
+                .collect();
+            let new_input = push_with_preds(*input, pushed);
+            LogicalPlan::Projection {
                 exprs,
                 schema,
                 input: Box::new(new_input),
-            };
-            wrap_filter(proj, incoming)
+            }
         }
         LogicalPlan::Aggregate {
             group_by,
@@ -191,6 +194,90 @@ fn push_with_preds(plan: LogicalPlan, mut incoming: Vec<BoundExpr>) -> LogicalPl
             };
             wrap_filter(topn, incoming)
         }
+    }
+}
+
+pub fn substitute_columns(expr: &BoundExpr, mapping: &[(String, BoundExpr)]) -> BoundExpr {
+    match expr {
+        BoundExpr::ColumnRef { index, .. } => mapping
+            .get(*index)
+            .map(|(_, e)| e.clone())
+            .unwrap_or_else(|| expr.clone()),
+        BoundExpr::Literal(v) => BoundExpr::Literal(v.clone()),
+        BoundExpr::UnaryOp {
+            op,
+            expr: inner,
+            data_type,
+        } => BoundExpr::UnaryOp {
+            op: *op,
+            expr: Box::new(substitute_columns(inner, mapping)),
+            data_type: data_type.clone(),
+        },
+        BoundExpr::BinaryOp {
+            left,
+            op,
+            right,
+            data_type,
+        } => BoundExpr::BinaryOp {
+            left: Box::new(substitute_columns(left, mapping)),
+            op: *op,
+            right: Box::new(substitute_columns(right, mapping)),
+            data_type: data_type.clone(),
+        },
+        BoundExpr::IsNull {
+            expr: inner,
+            negated,
+        } => BoundExpr::IsNull {
+            expr: Box::new(substitute_columns(inner, mapping)),
+            negated: *negated,
+        },
+        BoundExpr::InList {
+            expr: inner,
+            list,
+            negated,
+        } => BoundExpr::InList {
+            expr: Box::new(substitute_columns(inner, mapping)),
+            list: list
+                .iter()
+                .map(|e| substitute_columns(e, mapping))
+                .collect(),
+            negated: *negated,
+        },
+        BoundExpr::Like {
+            expr: inner,
+            pattern,
+            negated,
+        } => BoundExpr::Like {
+            expr: Box::new(substitute_columns(inner, mapping)),
+            pattern: Box::new(substitute_columns(pattern, mapping)),
+            negated: *negated,
+        },
+        BoundExpr::Cast {
+            expr: inner,
+            target_type,
+        } => BoundExpr::Cast {
+            expr: Box::new(substitute_columns(inner, mapping)),
+            target_type: target_type.clone(),
+        },
+        BoundExpr::Case {
+            when_then,
+            else_expr,
+            data_type,
+        } => BoundExpr::Case {
+            when_then: when_then
+                .iter()
+                .map(|(w, t)| {
+                    (
+                        substitute_columns(w, mapping),
+                        substitute_columns(t, mapping),
+                    )
+                })
+                .collect(),
+            else_expr: else_expr
+                .as_ref()
+                .map(|e| Box::new(substitute_columns(e, mapping))),
+            data_type: data_type.clone(),
+        },
     }
 }
 

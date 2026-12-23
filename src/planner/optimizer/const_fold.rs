@@ -1,30 +1,64 @@
 use crate::execution::eval_constant_scalar;
 use crate::planner::logical_plan::LogicalPlan;
+use crate::sql::ast::{BinaryOp, UnaryOp};
 use crate::sql::binder::{AggCall, BoundExpr, SortKey};
+use crate::types::ScalarValue;
 
-/// Recursively folds pure literal subtrees across the entire logical plan.
+/// Recursively folds pure literal subtrees and applies boolean simplification identities.
 pub fn fold_constants(expr: BoundExpr) -> BoundExpr {
     let folded = match expr {
         BoundExpr::UnaryOp {
             op,
             expr: inner,
             data_type,
-        } => BoundExpr::UnaryOp {
-            op,
-            expr: Box::new(fold_constants(*inner)),
-            data_type,
-        },
+        } => {
+            let inner = fold_constants(*inner);
+            if op == UnaryOp::Not
+                && let BoundExpr::UnaryOp {
+                    op: UnaryOp::Not,
+                    expr: double_inner,
+                    ..
+                } = inner
+            {
+                return *double_inner;
+            }
+            BoundExpr::UnaryOp {
+                op,
+                expr: Box::new(inner),
+                data_type,
+            }
+        }
         BoundExpr::BinaryOp {
             left,
             op,
             right,
             data_type,
-        } => BoundExpr::BinaryOp {
-            left: Box::new(fold_constants(*left)),
-            op,
-            right: Box::new(fold_constants(*right)),
-            data_type,
-        },
+        } => {
+            let left = fold_constants(*left);
+            let right = fold_constants(*right);
+            // Boolean algebraic identities
+            match (op, &left, &right) {
+                (BinaryOp::And, BoundExpr::Literal(ScalarValue::Boolean(true)), _) => return right,
+                (BinaryOp::And, _, BoundExpr::Literal(ScalarValue::Boolean(true))) => return left,
+                (BinaryOp::And, BoundExpr::Literal(ScalarValue::Boolean(false)), _)
+                | (BinaryOp::And, _, BoundExpr::Literal(ScalarValue::Boolean(false))) => {
+                    return BoundExpr::Literal(ScalarValue::Boolean(false));
+                }
+                (BinaryOp::Or, BoundExpr::Literal(ScalarValue::Boolean(false)), _) => return right,
+                (BinaryOp::Or, _, BoundExpr::Literal(ScalarValue::Boolean(false))) => return left,
+                (BinaryOp::Or, BoundExpr::Literal(ScalarValue::Boolean(true)), _)
+                | (BinaryOp::Or, _, BoundExpr::Literal(ScalarValue::Boolean(true))) => {
+                    return BoundExpr::Literal(ScalarValue::Boolean(true));
+                }
+                _ => {}
+            }
+            BoundExpr::BinaryOp {
+                left: Box::new(left),
+                op,
+                right: Box::new(right),
+                data_type,
+            }
+        }
         BoundExpr::IsNull { expr, negated } => BoundExpr::IsNull {
             expr: Box::new(fold_constants(*expr)),
             negated,
@@ -80,10 +114,18 @@ pub fn fold_constants(expr: BoundExpr) -> BoundExpr {
 pub fn fold_plan_constants(plan: LogicalPlan) -> LogicalPlan {
     match plan {
         LogicalPlan::Scan { .. } => plan,
-        LogicalPlan::Filter { predicate, input } => LogicalPlan::Filter {
-            predicate: fold_constants(predicate),
-            input: Box::new(fold_plan_constants(*input)),
-        },
+        LogicalPlan::Filter { predicate, input } => {
+            let pred = fold_constants(predicate);
+            let child = fold_plan_constants(*input);
+            if matches!(pred, BoundExpr::Literal(ScalarValue::Boolean(true))) {
+                child
+            } else {
+                LogicalPlan::Filter {
+                    predicate: pred,
+                    input: Box::new(child),
+                }
+            }
+        }
         LogicalPlan::Projection {
             exprs,
             schema,
@@ -122,18 +164,27 @@ pub fn fold_plan_constants(plan: LogicalPlan) -> LogicalPlan {
             schema,
             left,
             right,
-        } => LogicalPlan::Join {
-            join_type,
-            on: on
-                .into_iter()
-                .map(|(l, r)| (fold_constants(l), fold_constants(r)))
-                .collect(),
-            residual: residual.map(fold_constants),
-            build_side,
-            schema,
-            left: Box::new(fold_plan_constants(*left)),
-            right: Box::new(fold_plan_constants(*right)),
-        },
+        } => {
+            let new_res = residual.map(fold_constants).and_then(|r| {
+                if matches!(r, BoundExpr::Literal(ScalarValue::Boolean(true))) {
+                    None
+                } else {
+                    Some(r)
+                }
+            });
+            LogicalPlan::Join {
+                join_type,
+                on: on
+                    .into_iter()
+                    .map(|(l, r)| (fold_constants(l), fold_constants(r)))
+                    .collect(),
+                residual: new_res,
+                build_side,
+                schema,
+                left: Box::new(fold_plan_constants(*left)),
+                right: Box::new(fold_plan_constants(*right)),
+            }
+        }
         LogicalPlan::Sort { order_by, input } => LogicalPlan::Sort {
             order_by: order_by
                 .into_iter()

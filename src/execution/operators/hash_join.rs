@@ -218,10 +218,21 @@ impl PhysicalOperator for VectorizedHashJoin {
     }
 
     fn detail(&self) -> String {
+        let conds: Vec<String> = self
+            .on
+            .iter()
+            .map(|(l, r)| {
+                format!(
+                    "{} = {}",
+                    crate::planner::explain::format_bound_expr(l),
+                    crate::planner::explain::format_bound_expr(r)
+                )
+            })
+            .collect();
         format!(
-            "{:?}, equi_keys={}, build={:?}",
+            "{:?}, on=({}), build={:?}",
             self.join_type,
-            self.on.len(),
+            conds.join(" AND "),
             self.effective_build_side()
         )
     }
