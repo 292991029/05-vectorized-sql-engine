@@ -39,6 +39,7 @@ pub fn format_bound_expr(expr: &BoundExpr) -> String {
                 BinaryOp::Mul => "*",
                 BinaryOp::Div => "/",
                 BinaryOp::Mod => "%",
+                BinaryOp::Concat => "||",
             };
             format!("{} {sym} {}", format_bound_expr(left), format_bound_expr(right))
         }
@@ -117,6 +118,9 @@ fn write_logical_node(
     };
 
     match plan {
+        LogicalPlan::EmptyRelation { .. } => {
+            let _ = writeln!(out, "{prefix}{branch}EmptyRelation [1 row]");
+        }
         LogicalPlan::Scan {
             table_name,
             source,

@@ -90,20 +90,44 @@ pub fn format_csv(schema: &Schema, chunks: &[DataChunk]) -> String {
     let _ = writeln!(out, "{}", header.join(","));
 
     for chunk in chunks {
-        for r in 0..chunk.len() {
-            let mut cells = Vec::with_capacity(schema.len());
-            for c in 0..schema.len() {
-                let val = chunk.value_at(c, r);
-                if val.is_null() {
-                    cells.push(String::new());
-                } else {
-                    cells.push(escape_csv_cell(&val.format_display()));
-                }
-            }
-            let _ = writeln!(out, "{}", cells.join(","));
-        }
+        let _ = write_csv_chunk_string(schema, chunk, &mut out);
     }
     out
+}
+
+pub fn write_csv_header<W: std::io::Write>(schema: &Schema, out: &mut W) -> std::io::Result<()> {
+    let header: Vec<String> = schema
+        .columns
+        .iter()
+        .map(|c| escape_csv_cell(&c.name))
+        .collect();
+    writeln!(out, "{}", header.join(","))
+}
+
+pub fn write_csv_chunk<W: std::io::Write>(
+    schema: &Schema,
+    chunk: &DataChunk,
+    out: &mut W,
+) -> std::io::Result<()> {
+    let mut buf = String::new();
+    write_csv_chunk_string(schema, chunk, &mut buf);
+    out.write_all(buf.as_bytes())
+}
+
+fn write_csv_chunk_string(schema: &Schema, chunk: &DataChunk, out: &mut String) {
+    let width = schema.len();
+    for r in 0..chunk.len() {
+        for c in 0..width {
+            if c > 0 {
+                out.push(',');
+            }
+            let val = chunk.value_at(c, r);
+            if !val.is_null() {
+                out.push_str(&escape_csv_cell(&val.format_display()));
+            }
+        }
+        out.push('\n');
+    }
 }
 
 fn escape_csv_cell(s: &str) -> String {

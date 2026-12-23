@@ -93,12 +93,13 @@ pub fn reorder_joins(plan: LogicalPlan) -> LogicalPlan {
             schema,
             input: Box::new(reorder_joins(*input)),
         },
-        scan @ LogicalPlan::Scan { .. } => scan,
+        node @ (LogicalPlan::EmptyRelation { .. } | LogicalPlan::Scan { .. }) => node,
     }
 }
 
 pub fn estimate_cardinality(plan: &LogicalPlan) -> Option<f64> {
     match plan {
+        LogicalPlan::EmptyRelation { .. } => Some(1.0),
         LogicalPlan::Scan { source, .. } => source.estimated_rows().map(|r| r as f64),
         LogicalPlan::Filter { predicate, input } => {
             let base = estimate_cardinality(input)?;

@@ -1,4 +1,4 @@
-use crate::cli::formatter::{format_csv, format_table};
+use crate::cli::formatter::{format_csv, format_table, write_csv_chunk, write_csv_header};
 use crate::error::format_error_with_sql;
 use crate::{Engine, ExecutionEngine, QueryResult};
 use std::io::{BufRead, Write};
@@ -256,6 +256,37 @@ pub fn execute_and_print<W: Write>(
     output: &mut W,
     cfg: &ReplConfig,
 ) -> std::io::Result<()> {
+    if cfg.format == OutputFormat::Csv
+        && !sql.trim_start().len().eq(&0)
+        && !sql
+            .split_whitespace()
+            .next()
+            .is_some_and(|w| w.eq_ignore_ascii_case("EXPLAIN"))
+    {
+        let t0 = std::time::Instant::now();
+        match engine.execute_stream(sql) {
+            Ok(mut stream) => {
+                let schema = stream.schema().clone();
+                write_csv_header(&schema, output)?;
+                for chunk_res in &mut stream {
+                    match chunk_res {
+                        Ok(chunk) => write_csv_chunk(&schema, &chunk, output)?,
+                        Err(err) => {
+                            writeln!(output, "{}", format_error_with_sql(sql, &err))?;
+                            return Ok(());
+                        }
+                    }
+                }
+                if cfg.timer {
+                    writeln!(output, "Time: {:.2}ms", (t0.elapsed().as_nanos() as f64) / 1_000_000.0)?;
+                }
+            }
+            Err(err) => {
+                writeln!(output, "{}", format_error_with_sql(sql, &err))?;
+            }
+        }
+        return Ok(());
+    }
     match engine.execute_sql(sql) {
         Ok(QueryResult::Rows {
             schema,

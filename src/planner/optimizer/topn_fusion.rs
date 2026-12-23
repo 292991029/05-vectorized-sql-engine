@@ -102,6 +102,6 @@ pub fn fuse_topn(plan: LogicalPlan) -> LogicalPlan {
             schema,
             input: Box::new(fuse_topn(*input)),
         },
-        scan @ LogicalPlan::Scan { .. } => scan,
+        node @ (LogicalPlan::EmptyRelation { .. } | LogicalPlan::Scan { .. }) => node,
     }
 }

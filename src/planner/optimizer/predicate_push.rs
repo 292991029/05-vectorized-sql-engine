@@ -18,6 +18,7 @@ fn push_with_preds(plan: LogicalPlan, mut incoming: Vec<BoundExpr>) -> LogicalPl
             split_conjunction(predicate, &mut incoming);
             push_with_preds(*input, incoming)
         }
+        empty @ LogicalPlan::EmptyRelation { .. } => wrap_filter(empty, incoming),
         LogicalPlan::Scan {
             table_name,
             source,

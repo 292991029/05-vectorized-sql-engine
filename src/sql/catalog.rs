@@ -1,7 +1,7 @@
 use crate::error::{EngineError, Result};
-use crate::storage::{CsvTableSource, ParquetTableSource, Schema, default_table_name};
+use crate::storage::{CsvOptions, CsvTableSource, ParquetTableSource, Schema, default_table_name};
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
 pub enum TableSource {
@@ -19,8 +19,15 @@ impl TableSource {
         match ext.as_str() {
             "parquet" | "pq" => Ok(TableSource::Parquet(ParquetTableSource::open(path)?)),
             "csv" | "tbl" => Ok(TableSource::Csv(CsvTableSource::open(path)?)),
+            "tsv" => Ok(TableSource::Csv(CsvTableSource::open_with_options(
+                path,
+                CsvOptions {
+                    delimiter: b'\t',
+                    has_header: true,
+                },
+            )?)),
             _ => Err(EngineError::StorageError(format!(
-                "unsupported file format '{}' (expected .csv or .parquet)",
+                "unsupported file format '{}' (expected .csv, .tsv, or .parquet)",
                 path.display()
             ))),
         }
@@ -55,14 +62,48 @@ impl TableSource {
     }
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub struct Catalog {
     tables: BTreeMap<String, TableSource>,
+    external_access: bool,
+    allowed_dir: Option<PathBuf>,
+}
+
+impl Default for Catalog {
+    fn default() -> Self {
+        Self {
+            tables: BTreeMap::new(),
+            external_access: true,
+            allowed_dir: None,
+        }
+    }
 }
 
 impl Catalog {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn external_access(&self) -> bool {
+        self.external_access
+    }
+
+    pub fn set_external_access(&mut self, enabled: bool) {
+        self.external_access = enabled;
+    }
+
+    pub fn allowed_dir(&self) -> Option<&Path> {
+        self.allowed_dir.as_deref()
+    }
+
+    pub fn set_allowed_dir(&mut self, dir: Option<PathBuf>) -> Result<()> {
+        self.allowed_dir = match dir {
+            Some(p) => Some(p.canonicalize().map_err(|e| {
+                EngineError::StorageError(format!("invalid allowed_dir '{}': {e}", p.display()))
+            })?),
+            None => None,
+        };
+        Ok(())
     }
 
     pub fn register_file(&mut self, name: impl Into<String>, path: &Path) -> Result<()> {
@@ -97,7 +138,7 @@ impl Catalog {
                 .and_then(|e| e.to_str())
                 .map(|s| s.to_ascii_lowercase())
                 .unwrap_or_default();
-            if matches!(ext.as_str(), "parquet" | "pq" | "csv") {
+            if matches!(ext.as_str(), "parquet" | "pq" | "csv" | "tsv") {
                 let name = default_table_name(&path);
                 self.register_file(name, &path)?;
                 count += 1;
@@ -112,7 +153,24 @@ impl Catalog {
 
     pub fn resolve_table_or_file(&self, name_or_path: &str, is_file_path: bool) -> Result<TableSource> {
         if is_file_path {
-            return TableSource::open_file(Path::new(name_or_path));
+            if !self.external_access {
+                return Err(EngineError::BindError(
+                    "external file access is disabled".to_string(),
+                ));
+            }
+            let target = Path::new(name_or_path);
+            if let Some(ref root) = self.allowed_dir {
+                let canon = target.canonicalize().map_err(|e| {
+                    EngineError::StorageError(format!("cannot open file '{name_or_path}': {e}"))
+                })?;
+                if !canon.starts_with(root) {
+                    return Err(EngineError::BindError(format!(
+                        "file path '{name_or_path}' is outside allowed directory"
+                    )));
+                }
+                return TableSource::open_file(&canon);
+            }
+            return TableSource::open_file(target);
         }
         self.get_table(name_or_path)
             .cloned()

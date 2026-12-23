@@ -12,6 +12,9 @@ pub enum BuildSide {
 
 #[derive(Debug, Clone)]
 pub enum LogicalPlan {
+    EmptyRelation {
+        schema: Schema,
+    },
     Scan {
         table_name: String,
         source: TableSource,
@@ -68,7 +71,8 @@ pub enum LogicalPlan {
 impl LogicalPlan {
     pub fn schema(&self) -> &Schema {
         match self {
-            LogicalPlan::Scan { schema, .. }
+            LogicalPlan::EmptyRelation { schema }
+            | LogicalPlan::Scan { schema, .. }
             | LogicalPlan::Projection { schema, .. }
             | LogicalPlan::Aggregate { schema, .. }
             | LogicalPlan::Join { schema, .. }
@@ -82,6 +86,7 @@ impl LogicalPlan {
 
     pub fn estimated_rows(&self) -> Option<u64> {
         match self {
+            LogicalPlan::EmptyRelation { .. } => Some(1),
             LogicalPlan::Scan { source, .. } => source.estimated_rows(),
             LogicalPlan::Filter { input, .. } => {
                 input.estimated_rows().map(|r| (r / 2).max(1))

@@ -120,6 +120,21 @@ fn main() {
             "--no-opt" => {
                 engine.set_optimize(false);
             }
+            "--no-external-access" => {
+                engine.set_external_access(false);
+            }
+            "--allowed-dir" => {
+                i += 1;
+                if let Some(dir) = args.get(i) {
+                    if let Err(e) = engine.set_allowed_dir(Some(std::path::PathBuf::from(dir))) {
+                        eprintln!("Error setting allowed-dir '{dir}': {e}");
+                        std::process::exit(1);
+                    }
+                } else {
+                    eprintln!("Error: --allowed-dir requires a directory path");
+                    std::process::exit(1);
+                }
+            }
             "--passes" => {
                 i += 1;
                 let Some(passes) = args.get(i).and_then(|v| Passes::parse(v)) else {
@@ -150,6 +165,8 @@ fn main() {
                        --engine <vectorized|row> Execution engine (vectorized or row)\n\
                        --threads <n>            Worker threads for Morsel parallel scan (default: logical cores)\n\
                        --no-opt                 Disable RBO optimizer\n\
+                       --no-external-access     Disable direct FROM 'path' file access\n\
+                       --allowed-dir <dir>      Restrict FROM 'path' access to this directory\n\
                        --passes <list>          all, none or comma-separated fold,predicate,projection,topn,join\n\
                        --json                   JSON results for -c SELECT or one SELECT per stdin line\n\
                        --profile-json           Also include actual plan, operator metrics and workers\n\

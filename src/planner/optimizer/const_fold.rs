@@ -122,7 +122,7 @@ pub fn fold_constants(expr: BoundExpr) -> BoundExpr {
 
 pub fn fold_plan_constants(plan: LogicalPlan) -> LogicalPlan {
     match plan {
-        LogicalPlan::Scan { .. } => plan,
+        LogicalPlan::EmptyRelation { .. } | LogicalPlan::Scan { .. } => plan,
         LogicalPlan::Filter { predicate, input } => {
             let pred = fold_constants(predicate);
             let child = fold_plan_constants(*input);

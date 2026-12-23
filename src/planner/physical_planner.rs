@@ -16,6 +16,9 @@ pub struct PhysicalPlanner;
 impl PhysicalPlanner {
     pub fn plan(logical: &LogicalPlan) -> Result<Box<dyn PhysicalOperator>> {
         match logical {
+            LogicalPlan::EmptyRelation { schema } => {
+                Ok(Box::new(EmptyRelationOperator::new(schema.clone())))
+            }
             LogicalPlan::Scan {
                 table_name,
                 source,
@@ -119,5 +122,53 @@ impl PhysicalPlanner {
                 )))
             }
         }
+    }
+}
+
+struct EmptyRelationOperator {
+    schema: crate::storage::Schema,
+    emitted: bool,
+    metrics: crate::execution::metrics::OperatorMetrics,
+}
+
+impl EmptyRelationOperator {
+    fn new(schema: crate::storage::Schema) -> Self {
+        Self {
+            schema,
+            emitted: false,
+            metrics: crate::execution::metrics::OperatorMetrics::default(),
+        }
+    }
+}
+
+impl PhysicalOperator for EmptyRelationOperator {
+    fn name(&self) -> &str {
+        "EmptyRelation"
+    }
+    fn detail(&self) -> String {
+        "1 row".to_string()
+    }
+    fn schema(&self) -> &crate::storage::Schema {
+        &self.schema
+    }
+    fn open(&mut self) -> Result<()> {
+        self.emitted = false;
+        self.metrics = crate::execution::metrics::OperatorMetrics::default();
+        Ok(())
+    }
+    fn next_chunk(&mut self) -> Result<Option<crate::types::DataChunk>> {
+        if self.emitted {
+            return Ok(None);
+        }
+        self.emitted = true;
+        self.metrics.rows_out = 1;
+        self.metrics.batches_out = 1;
+        Ok(Some(crate::types::DataChunk::new(Vec::new(), 1)?))
+    }
+    fn metrics(&self) -> crate::execution::metrics::OperatorMetrics {
+        self.metrics.clone()
+    }
+    fn children(&self) -> Vec<&dyn PhysicalOperator> {
+        Vec::new()
     }
 }

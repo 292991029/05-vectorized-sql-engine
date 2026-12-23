@@ -99,6 +99,7 @@ pub enum BinaryOp {
     Mul,
     Div,
     Mod,
+    Concat,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

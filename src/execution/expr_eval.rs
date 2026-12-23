@@ -427,6 +427,35 @@ pub fn eval_scalar_func_scalar(
                 ))),
             }
         }
+        ScalarFunc::Trim => match args.first() {
+            Some(ScalarValue::Utf8(s)) => Ok(ScalarValue::Utf8(s.trim().to_string())),
+            Some(ScalarValue::Null) | None => Ok(ScalarValue::Null),
+            Some(other) => Err(EngineError::TypeError(format!(
+                "TRIM expects VARCHAR, got {}",
+                other.logical_type()
+            ))),
+        },
+        ScalarFunc::Length => match args.first() {
+            Some(ScalarValue::Utf8(s)) => Ok(ScalarValue::Int64(s.chars().count() as i64)),
+            Some(ScalarValue::Null) | None => Ok(ScalarValue::Null),
+            Some(other) => Err(EngineError::TypeError(format!(
+                "LENGTH expects VARCHAR, got {}",
+                other.logical_type()
+            ))),
+        },
+        ScalarFunc::Replace => {
+            if args.iter().any(ScalarValue::is_null) {
+                return Ok(ScalarValue::Null);
+            }
+            match (&args[0], &args[1], &args[2]) {
+                (ScalarValue::Utf8(s), ScalarValue::Utf8(from), ScalarValue::Utf8(to)) => {
+                    Ok(ScalarValue::Utf8(s.replace(from.as_str(), to.as_str())))
+                }
+                _ => Err(EngineError::TypeError(
+                    "REPLACE expects VARCHAR arguments".to_string(),
+                )),
+            }
+        }
     }
 }
 
@@ -746,6 +775,12 @@ pub fn eval_binary_scalar(
 
     if l.is_null() || r.is_null() {
         return Ok(ScalarValue::Null);
+    }
+
+    if op == BinaryOp::Concat {
+        let mut s = l.format_display();
+        s.push_str(&r.format_display());
+        return Ok(ScalarValue::Utf8(s));
     }
 
     // Comparisons

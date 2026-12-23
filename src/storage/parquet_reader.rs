@@ -288,20 +288,34 @@ fn parquet_to_logical_type(desc: &ColumnDescriptor) -> Result<LogicalType> {
     let physical = desc.physical_type();
 
     if let Some(ParquetLogicalType::Decimal(dec)) = logical {
-        let p = u8::try_from(dec.precision.clamp(1, 18)).unwrap_or(18);
+        let p = u8::try_from(dec.precision.clamp(1, 38)).unwrap_or(18);
         let s = u8::try_from(dec.scale.clamp(0, i32::from(p))).unwrap_or(0);
-        return Ok(LogicalType::Decimal64 {
-            precision: p,
-            scale: s,
-        });
+        return if p <= 18 {
+            Ok(LogicalType::Decimal64 {
+                precision: p,
+                scale: s,
+            })
+        } else {
+            Ok(LogicalType::Decimal128 {
+                precision: p,
+                scale: s,
+            })
+        };
     }
     if converted == ConvertedType::DECIMAL {
-        let p = u8::try_from(desc.type_precision().clamp(1, 18)).unwrap_or(18);
+        let p = u8::try_from(desc.type_precision().clamp(1, 38)).unwrap_or(18);
         let s = u8::try_from(desc.type_scale().clamp(0, i32::from(p))).unwrap_or(0);
-        return Ok(LogicalType::Decimal64 {
-            precision: p,
-            scale: s,
-        });
+        return if p <= 18 {
+            Ok(LogicalType::Decimal64 {
+                precision: p,
+                scale: s,
+            })
+        } else {
+            Ok(LogicalType::Decimal128 {
+                precision: p,
+                scale: s,
+            })
+        };
     }
     if matches!(logical, Some(ParquetLogicalType::Date)) || converted == ConvertedType::DATE {
         return Ok(LogicalType::Date32);
@@ -323,7 +337,7 @@ fn parquet_to_logical_type(desc: &ColumnDescriptor) -> Result<LogicalType> {
     }
 }
 
-fn decode_be_twos_complement_i64(bytes: &[u8]) -> Result<i64> {
+fn decode_be_twos_complement_i128(bytes: &[u8]) -> Result<i128> {
     if bytes.is_empty() {
         return Ok(0);
     }
@@ -332,14 +346,18 @@ fn decode_be_twos_complement_i64(bytes: &[u8]) -> Result<i64> {
     if bytes.len() <= 16 {
         let mut buf = [fill; 16];
         buf[16 - bytes.len()..].copy_from_slice(bytes);
-        let v = i128::from_be_bytes(buf);
-        i64::try_from(v)
-            .map_err(|_| EngineError::StorageError(format!("decimal value {v} overflows Decimal64")))
+        Ok(i128::from_be_bytes(buf))
     } else {
         Err(EngineError::StorageError(
             "parquet decimal byte width exceeds 16 bytes".to_string(),
         ))
     }
+}
+
+fn decode_be_twos_complement_i64(bytes: &[u8]) -> Result<i64> {
+    let v = decode_be_twos_complement_i128(bytes)?;
+    i64::try_from(v)
+        .map_err(|_| EngineError::StorageError(format!("decimal value {v} overflows Decimal64")))
 }
 
 fn extract_min_max(
@@ -408,6 +426,15 @@ fn bytes_to_scalar(bytes: &[u8], ty: &LogicalType) -> Option<ScalarValue> {
             decode_be_twos_complement_i64(bytes)
                 .ok()
                 .map(|value| ScalarValue::Decimal64 {
+                    value,
+                    precision: *precision,
+                    scale: *scale,
+                })
+        }
+        LogicalType::Decimal128 { precision, scale } => {
+            decode_be_twos_complement_i128(bytes)
+                .ok()
+                .map(|value| ScalarValue::Decimal128 {
                     value,
                     precision: *precision,
                     scale: *scale,
@@ -672,6 +699,29 @@ fn read_column_batch(
                     ColumnVector::flat(logical_type.clone(), FlatData::Decimal64(out), validity),
                     records_read,
                 ))
+            } else if matches!(logical_type, LogicalType::Decimal128 { .. }) {
+                let mut out = Vec::with_capacity(records_read);
+                if max_def > 0 {
+                    let mut vi = 0usize;
+                    for (row, &dl) in def_levels.iter().take(levels_read).enumerate() {
+                        if dl == max_def {
+                            out.push(decode_be_twos_complement_i128(vals[vi].data())?);
+                            vi += 1;
+                        } else {
+                            out.push(0);
+                            validity.set_null(row);
+                        }
+                    }
+                } else {
+                    for ba in vals.iter().take(records_read) {
+                        out.push(decode_be_twos_complement_i128(ba.data())?);
+                    }
+                }
+                validity.compact(records_read);
+                Ok((
+                    ColumnVector::flat(logical_type.clone(), FlatData::Decimal128(out), validity),
+                    records_read,
+                ))
             } else {
                 let mut buf = StringBuffer::with_capacity(records_read, records_read * 8);
                 if max_def > 0 {
@@ -747,6 +797,29 @@ fn read_column_batch(
                 validity.compact(records_read);
                 Ok((
                     ColumnVector::flat(logical_type.clone(), FlatData::Decimal64(out), validity),
+                    records_read,
+                ))
+            } else if matches!(logical_type, LogicalType::Decimal128 { .. }) {
+                let mut out = Vec::with_capacity(records_read);
+                if max_def > 0 {
+                    let mut vi = 0usize;
+                    for (row, &dl) in def_levels.iter().take(levels_read).enumerate() {
+                        if dl == max_def {
+                            out.push(decode_be_twos_complement_i128(vals[vi].data())?);
+                            vi += 1;
+                        } else {
+                            out.push(0);
+                            validity.set_null(row);
+                        }
+                    }
+                } else {
+                    for ba in vals.iter().take(records_read) {
+                        out.push(decode_be_twos_complement_i128(ba.data())?);
+                    }
+                }
+                validity.compact(records_read);
+                Ok((
+                    ColumnVector::flat(logical_type.clone(), FlatData::Decimal128(out), validity),
                     records_read,
                 ))
             } else {

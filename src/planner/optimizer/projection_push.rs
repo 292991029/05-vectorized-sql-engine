@@ -15,6 +15,7 @@ pub fn push_projections(plan: LogicalPlan) -> LogicalPlan {
 
 fn prune(plan: LogicalPlan, required: &BTreeSet<usize>) -> (LogicalPlan, HashMap<usize, usize>) {
     match plan {
+        empty @ LogicalPlan::EmptyRelation { .. } => (empty, HashMap::new()),
         LogicalPlan::Scan {
             table_name,
             source,

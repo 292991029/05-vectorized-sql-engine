@@ -18,7 +18,7 @@ use crate::storage::{CsvTableSource, ParquetTableSource, Schema, TableFilter};
 use crate::types::{ColumnVector, DataChunk, FlatData, LogicalType, VECTOR_SIZE};
 use std::fmt::Write;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::time::Instant;
 
 const CSV_PARALLEL_MIN_BYTES: u64 = 4 * 1024 * 1024;
@@ -111,28 +111,40 @@ pub fn execute_parallel_parquet_pipeline(
     plan: &LogicalPlan,
     num_threads: usize,
 ) -> Result<Option<(Schema, Vec<DataChunk>, String)>> {
-    run_parallel(plan, num_threads, None)
+    run_parallel(plan, num_threads, None, None)
+}
+
+#[inline]
+fn check_cancelled(cancel: Option<&AtomicBool>) -> Result<()> {
+    if cancel.is_some_and(|f| f.load(AtomicOrdering::Relaxed)) {
+        return Err(EngineError::ExecutionError("query cancelled".to_string()));
+    }
+    Ok(())
 }
 
 pub(crate) fn run_parallel(
     plan: &LogicalPlan,
     num_threads: usize,
     trace: Option<&mut Profile>,
+    cancel: Option<&AtomicBool>,
 ) -> Result<Option<(Schema, Vec<DataChunk>, String)>> {
     if num_threads <= 1 {
         return Ok(None);
     }
+    check_cancelled(cancel)?;
 
     if let Some(spec) = extract_parallel_agg_spec(plan) {
         let source = spec.source.clone();
         return match source {
-            TableSource::Parquet(pq) => execute_parallel_parquet_agg(spec, pq, num_threads, trace),
-            TableSource::Csv(csv) => execute_parallel_csv_agg(spec, csv, num_threads, trace),
+            TableSource::Parquet(pq) => {
+                execute_parallel_parquet_agg(spec, pq, num_threads, trace, cancel)
+            }
+            TableSource::Csv(csv) => execute_parallel_csv_agg(spec, csv, num_threads, trace, cancel),
         };
     }
 
     if let Some(spec) = extract_parallel_join_spec(plan) {
-        return execute_parallel_join_probe(spec, num_threads, trace);
+        return execute_parallel_join_probe(spec, num_threads, trace, cancel);
     }
 
     Ok(None)
@@ -601,6 +613,7 @@ fn execute_parallel_parquet_agg(
     pq_source: ParquetTableSource,
     num_threads: usize,
     trace: Option<&mut Profile>,
+    cancel: Option<&AtomicBool>,
 ) -> Result<Option<(Schema, Vec<DataChunk>, String)>> {
     let t_start = Instant::now();
     let coord = ParquetMorselCoordinator::new(pq_source, spec.projection.clone(), &spec.scan_filters)?;
@@ -638,12 +651,14 @@ fn execute_parallel_parquet_agg(
                 let mut acc = AggAccumulator::new(gb_ref, aggs_ref, agg_schema_ref);
 
                 while let Some(rg_idx) = coord_ref.claim_next_row_group() {
+                    check_cancelled(cancel)?;
                     let start = clock();
                     let mut reader = coord_ref
                         .source
                         .scan_row_groups(coord_ref.projection.clone(), vec![rg_idx])?;
                     times[0] += elapsed(start);
                     loop {
+                        check_cancelled(cancel)?;
                         let start = clock();
                         let batch = reader.next_chunk()?;
                         times[0] += elapsed(start);
@@ -771,14 +786,19 @@ fn execute_parallel_csv_agg(
     csv_source: CsvTableSource,
     num_threads: usize,
     trace: Option<&mut Profile>,
+    cancel: Option<&AtomicBool>,
 ) -> Result<Option<(Schema, Vec<DataChunk>, String)>> {
     let file_size = csv_source.file_size()?;
     if file_size < CSV_PARALLEL_MIN_BYTES {
         return Ok(None);
     }
     let t_start = Instant::now();
-    let workers = num_threads.min((file_size / (2 * 1024 * 1024)).max(2) as usize);
-    let chunk_bytes = file_size / (workers as u64);
+    let target_workers = num_threads.min((file_size / (2 * 1024 * 1024)).max(2) as usize);
+    let ranges = csv_source.plan_safe_byte_ranges(target_workers)?;
+    if ranges.len() < 2 {
+        return Ok(None);
+    }
+    let workers = ranges.len();
     let mut conjuncts = Vec::new();
     if let Some(ref pred) = spec.where_pred {
         split_conjunction(pred.clone(), &mut conjuncts);
@@ -792,7 +812,7 @@ fn execute_parallel_csv_agg(
 
     let worker_results: Vec<Result<LocalAggOutput>> = std::thread::scope(|s| {
         let mut handles = Vec::with_capacity(workers);
-        for wid in 0..workers {
+        for &(start_b, end_b) in &ranges {
             let src_ref = &csv_source;
             let proj_ref = &spec.projection;
             let conj_ref = &conjuncts;
@@ -801,12 +821,6 @@ fn execute_parallel_csv_agg(
             let agg_schema_ref = &spec.agg_schema;
             let scanned_ref = &total_scanned;
             let filtered_ref = &total_filtered;
-            let start_b = (wid as u64) * chunk_bytes;
-            let end_b = if wid + 1 == workers {
-                file_size
-            } else {
-                (wid as u64 + 1) * chunk_bytes
-            };
 
             handles.push(s.spawn(move || -> Result<LocalAggOutput> {
                 let mut times = [0_u64; 3];
@@ -818,6 +832,7 @@ fn execute_parallel_csv_agg(
                 let mut reader = src_ref.scan_byte_range(start_b, end_b, proj_ref.clone())?;
                 times[0] += elapsed(start);
                 loop {
+                    check_cancelled(cancel)?;
                     let start = clock();
                     let batch = reader.next_chunk()?;
                     times[0] += elapsed(start);
@@ -924,6 +939,7 @@ fn execute_parallel_join_probe(
     spec: ParallelJoinSpec,
     num_threads: usize,
     trace: Option<&mut Profile>,
+    cancel: Option<&AtomicBool>,
 ) -> Result<Option<(Schema, Vec<DataChunk>, String)>> {
     let t_start = Instant::now();
     let coord = ParquetMorselCoordinator::new(
@@ -1000,12 +1016,14 @@ fn execute_parallel_join_probe(
                 let mut collected_chunks = Vec::new();
 
                 while let Some(rg_idx) = coord_ref.claim_next_row_group() {
+                    check_cancelled(cancel)?;
                     let start = clock();
                     let mut reader = coord_ref
                         .source
                         .scan_row_groups(coord_ref.projection.clone(), vec![rg_idx])?;
                     times[0] += elapsed(start);
                     loop {
+                        check_cancelled(cancel)?;
                         let start = clock();
                         let batch = reader.next_chunk()?;
                         times[0] += elapsed(start);

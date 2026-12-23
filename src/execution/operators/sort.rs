@@ -33,11 +33,7 @@ pub fn compare_sort_keys(
                 }
             }
             (false, false) => {
-                let raw = va
-                    .partial_cmp_values(vb)
-                    .ok()
-                    .flatten()
-                    .unwrap_or(Ordering::Equal);
+                let raw = va.total_cmp_values(vb).unwrap_or(Ordering::Equal);
                 if key.asc { raw } else { raw.reverse() }
             }
         };

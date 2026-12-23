@@ -178,6 +178,18 @@ impl<'a> Lexer<'a> {
                     self.advance_byte();
                     TokenKind::Percent
                 }
+                b'|' => {
+                    self.advance_byte();
+                    if self.peek() == Some(b'|') {
+                        self.advance_byte();
+                        TokenKind::Concat
+                    } else {
+                        return Err(EngineError::LexError {
+                            message: "unexpected character '|', expected '||'".to_string(),
+                            span,
+                        });
+                    }
+                }
                 b'.' => {
                     self.advance_byte();
                     TokenKind::Dot

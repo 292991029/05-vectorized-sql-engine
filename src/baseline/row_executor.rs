@@ -126,6 +126,7 @@ fn build_node(
 ) -> Result<Box<dyn RowOperator>> {
     let counters = trace.as_deref_mut().map(|nodes| {
         let (name, detail) = match plan {
+            LogicalPlan::EmptyRelation { .. } => ("RowEmptyRelation", "1 row".to_string()),
             LogicalPlan::Scan { table_name, schema, .. } => (
                 "RowScan", format!("{table_name}, cols=[{}]",
                     schema.columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(", "))
@@ -150,6 +151,10 @@ fn build_node(
     });
     let mut child = |p: &LogicalPlan| build_node(p, trace.as_deref_mut(), depth + 1);
     let inner: Box<dyn RowOperator> = match plan {
+        LogicalPlan::EmptyRelation { schema } => Box::new(RowEmptyRelation {
+            schema: schema.clone(),
+            emitted: false,
+        }),
         LogicalPlan::Scan {
             source,
             projection,
@@ -363,6 +368,28 @@ pub fn eval_row_expr(expr: &BoundExpr, row: &[ScalarValue]) -> Result<ScalarValu
 enum RowReader {
     Csv(CsvBatchReader),
     Parquet(ParquetBatchReader),
+}
+
+struct RowEmptyRelation {
+    schema: Schema,
+    emitted: bool,
+}
+
+impl RowOperator for RowEmptyRelation {
+    fn schema(&self) -> &Schema {
+        &self.schema
+    }
+    fn open(&mut self) -> Result<()> {
+        self.emitted = false;
+        Ok(())
+    }
+    fn next_row(&mut self) -> Result<Option<Vec<ScalarValue>>> {
+        if self.emitted {
+            return Ok(None);
+        }
+        self.emitted = true;
+        Ok(Some(Vec::new()))
+    }
 }
 
 struct RowScan {

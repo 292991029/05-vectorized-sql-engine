@@ -5,7 +5,7 @@ use crate::types::{
     ValidityMask, parse_date32, parse_decimal_str, rescale_decimal,
 };
 use std::fs::File;
-use std::io::{BufRead, BufReader, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 const CSV_BUF_CAPACITY: usize = 4 * 1024 * 1024;
@@ -29,6 +29,21 @@ impl DecimalWidths {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct CsvOptions {
+    pub delimiter: u8,
+    pub has_header: bool,
+}
+
+impl Default for CsvOptions {
+    fn default() -> Self {
+        Self {
+            delimiter: b',',
+            has_header: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CsvTableSource {
     pub path: PathBuf,
@@ -40,28 +55,59 @@ pub struct CsvTableSource {
 
 impl CsvTableSource {
     pub fn open(path: impl Into<PathBuf>) -> Result<Self> {
+        Self::open_with_options(path, CsvOptions::default())
+    }
+
+    pub fn open_with_options(path: impl Into<PathBuf>, opts: CsvOptions) -> Result<Self> {
         let path = path.into();
         let meta = std::fs::metadata(&path)?;
         let file_size = meta.len();
         let file = File::open(&path)?;
         let mut reader = BufReader::with_capacity(CSV_BUF_CAPACITY, file);
-        let delimiter = b',';
+        let delimiter = opts.delimiter;
 
         let mut line_buf = String::new();
-        let header_bytes = read_csv_record(&mut reader, &mut line_buf)?;
-        if header_bytes == 0 {
+        let first_bytes = read_csv_record(&mut reader, &mut line_buf)?;
+        if first_bytes == 0 {
             return Err(EngineError::StorageError(format!(
                 "CSV file '{}' is empty",
                 path.display()
             )));
         }
+        // Strip leading UTF-8 BOM (common in Excel-exported CSV/TSV files).
+        if let Some(stripped) = line_buf.strip_prefix('\u{FEFF}') {
+            let owned = stripped.to_string();
+            line_buf = owned;
+        }
 
-        let headers = parse_csv_fields(&line_buf, delimiter)?;
-        let num_cols = headers.len();
+        let first_fields = parse_csv_fields(&line_buf, delimiter)?;
+        let num_cols = first_fields.len();
+        let headers: Vec<String> = if opts.has_header {
+            first_fields.clone()
+        } else {
+            (0..num_cols).map(|i| format!("col_{i}")).collect()
+        };
+        let header_bytes = if opts.has_header { first_bytes } else { 0 };
         let mut inferred: Vec<Option<LogicalType>> = vec![None; num_cols];
         let mut widths = vec![DecimalWidths::default(); num_cols];
         let mut sample_rows: u64 = 0;
         let mut sample_bytes: u64 = 0;
+
+        if !opts.has_header {
+            sample_bytes += first_bytes as u64;
+            for (i, field) in first_fields.iter().enumerate().take(num_cols) {
+                let trimmed = field.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let cell_ty = infer_cell_type(trimmed);
+                if matches!(cell_ty, LogicalType::Int64 | LogicalType::Decimal64 { .. }) {
+                    widths[i].observe(trimmed);
+                }
+                inferred[i] = Some(cell_ty);
+            }
+            sample_rows += 1;
+        }
 
         while sample_rows < INFER_SAMPLE_ROWS as u64 {
             let n = read_csv_record(&mut reader, &mut line_buf)?;
@@ -171,7 +217,7 @@ impl CsvTableSource {
         Ok(Self {
             path,
             schema: Schema::new(columns),
-            has_header: true,
+            has_header: opts.has_header,
             delimiter,
             estimated_rows,
         })
@@ -184,6 +230,21 @@ impl CsvTableSource {
         schema: Schema,
         has_header: bool,
     ) -> Result<Self> {
+        Self::open_with_schema_and_options(
+            path,
+            schema,
+            CsvOptions {
+                delimiter: b',',
+                has_header,
+            },
+        )
+    }
+
+    pub fn open_with_schema_and_options(
+        path: impl Into<PathBuf>,
+        schema: Schema,
+        opts: CsvOptions,
+    ) -> Result<Self> {
         let path = path.into();
         let meta = std::fs::metadata(&path)?;
         let file_size = meta.len();
@@ -191,14 +252,92 @@ impl CsvTableSource {
         Ok(Self {
             path,
             schema,
-            has_header,
-            delimiter: b',',
+            has_header: opts.has_header,
+            delimiter: opts.delimiter,
             estimated_rows,
         })
     }
 
     pub fn file_size(&self) -> Result<u64> {
         Ok(std::fs::metadata(&self.path)?.len())
+    }
+
+    /// Computes disjoint, quote-aware record-aligned byte ranges `[start, end)` for parallel CSV scan.
+    ///
+    /// Tracks RFC-4180 `in_quotes` state from byte 0 so embedded newlines inside quoted fields
+    /// (e.g. `"line1\nline2"`) are NEVER split across worker threads.
+    pub fn plan_safe_byte_ranges(&self, num_chunks: usize) -> Result<Vec<(u64, u64)>> {
+        let file_size = self.file_size()?;
+        if file_size == 0 || num_chunks == 0 {
+            return Ok(Vec::new());
+        }
+        let mut file = File::open(&self.path)?;
+        let mut buf = vec![0_u8; 1024 * 1024];
+        let mut offset = 0_u64;
+        let mut in_quotes = false;
+        let mut data_start = if self.has_header { None } else { Some(0_u64) };
+        let mut splits: Vec<u64> = Vec::with_capacity(num_chunks + 1);
+        let mut targets: Vec<u64> = Vec::new();
+        let mut next_target = 0usize;
+
+        let init_targets = |ds: u64, fs: u64, nc: usize| -> Vec<u64> {
+            let data_len = fs.saturating_sub(ds);
+            if nc <= 1 || data_len == 0 {
+                return Vec::new();
+            }
+            (1..nc)
+                .map(|k| ds + (data_len * (k as u64)) / (nc as u64))
+                .collect()
+        };
+        if let Some(ds) = data_start {
+            splits.push(ds);
+            targets = init_targets(ds, file_size, num_chunks);
+        }
+
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            for &b in &buf[..n] {
+                offset += 1;
+                if b == b'"' {
+                    in_quotes = !in_quotes;
+                } else if b == b'\n' && !in_quotes {
+                    if data_start.is_none() {
+                        data_start = Some(offset);
+                        splits.push(offset);
+                        targets = init_targets(offset, file_size, num_chunks);
+                    } else {
+                        while next_target < targets.len() && offset >= targets[next_target] {
+                            if splits.last().copied() != Some(offset) && offset < file_size {
+                                splits.push(offset);
+                            }
+                            next_target += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        let Some(ds) = data_start else {
+            // File had only a header line with no trailing newline.
+            return Ok(Vec::new());
+        };
+        if ds >= file_size {
+            return Ok(Vec::new());
+        }
+        if splits.last().copied() != Some(file_size) {
+            splits.push(file_size);
+        }
+
+        let mut ranges = Vec::with_capacity(splits.len().saturating_sub(1));
+        for pair in splits.windows(2) {
+            if pair[0] < pair[1] {
+                ranges.push((pair[0], pair[1]));
+            }
+        }
+        Ok(ranges)
     }
 
     pub fn scan(&self, projection: Option<Vec<usize>>) -> Result<CsvBatchReader> {
@@ -226,6 +365,7 @@ pub struct CsvBatchReader {
     pos: u64,
     end_byte: Option<u64>,
     eof: bool,
+    strip_bom_first: bool,
     path_display: String,
 }
 
@@ -251,10 +391,13 @@ impl CsvBatchReader {
             pos,
             end_byte: None,
             eof: false,
+            strip_bom_first: !source.has_header,
             path_display: source.path.display().to_string(),
         })
     }
 
+    /// Creates a reader over an exact, quote-aware record-aligned byte range `[start_byte, end_byte)`
+    /// produced by `CsvTableSource::plan_safe_byte_ranges`.
     pub fn new_byte_range(
         source: &CsvTableSource,
         start_byte: u64,
@@ -265,48 +408,19 @@ impl CsvBatchReader {
         let projected_schema = source.schema.project(&projected_indices)?;
 
         let mut file = File::open(&source.path)?;
-        let mut pos = start_byte;
-        if start_byte > 0 {
-            // Seek to `start_byte - 1` so if `start_byte` starts right after '\n',
-            // we discard just that '\n' and do NOT accidentally skip the next full line!
-            file.seek(SeekFrom::Start(start_byte - 1))?;
-            pos = start_byte - 1;
-        }
-        let mut reader = BufReader::with_capacity(CSV_BUF_CAPACITY, file);
-        let mut line_buf = String::new();
-        if start_byte == 0 {
-            if source.has_header {
-                pos += read_csv_record(&mut reader, &mut line_buf)? as u64;
-            }
-        } else {
-            let mut skip = Vec::new();
-            let n = reader.read_until(b'\n', &mut skip)?;
-            if n == 0 {
-                return Ok(Self {
-                    reader,
-                    delimiter: source.delimiter,
-                    projected_indices,
-                    projected_schema,
-                    line_buf,
-                    pos,
-                    end_byte: Some(end_byte),
-                    eof: true,
-                    path_display: source.path.display().to_string(),
-                });
-            }
-            pos += n as u64;
-        }
-
-        let eof = pos >= end_byte;
+        file.seek(SeekFrom::Start(start_byte))?;
+        let reader = BufReader::with_capacity(CSV_BUF_CAPACITY, file);
+        let eof = start_byte >= end_byte;
         Ok(Self {
             reader,
             delimiter: source.delimiter,
             projected_indices,
             projected_schema,
-            line_buf,
-            pos,
+            line_buf: String::new(),
+            pos: start_byte,
             end_byte: Some(end_byte),
             eof,
+            strip_bom_first: start_byte == 0 && !source.has_header,
             path_display: source.path.display().to_string(),
         })
     }
@@ -341,6 +455,13 @@ impl CsvBatchReader {
                 break;
             }
             self.pos += n as u64;
+            if self.strip_bom_first {
+                self.strip_bom_first = false;
+                if let Some(stripped) = self.line_buf.strip_prefix('\u{FEFF}') {
+                    let owned = stripped.to_string();
+                    self.line_buf = owned;
+                }
+            }
             let fields = parse_csv_fields(&self.line_buf, self.delimiter)?;
             for (out_idx, &src_idx) in self.projected_indices.iter().enumerate() {
                 let raw = fields.get(src_idx).map(String::as_str).unwrap_or("");
@@ -550,43 +671,46 @@ impl ColBuilder {
 }
 
 /// Reads a single logical CSV record handling `\n`, `\r\n`, and quoted embedded newlines.
-/// Returns total bytes read (`0` on EOF).
+/// Returns total bytes read including any skipped blank lines (`0` on EOF).
 fn read_csv_record(reader: &mut BufReader<File>, out: &mut String) -> Result<usize> {
-    out.clear();
-    let mut total_bytes = 0usize;
-    let mut in_quotes = false;
+    let mut skipped_bytes = 0usize;
     loop {
-        let mut chunk = String::new();
-        let n = reader.read_line(&mut chunk)?;
-        if n == 0 {
-            break;
-        }
-        total_bytes += n;
-        let bytes = chunk.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            if bytes[i] == b'"' {
-                in_quotes = !in_quotes;
+        out.clear();
+        let mut total_bytes = 0usize;
+        let mut in_quotes = false;
+        loop {
+            let mut chunk = String::new();
+            let n = reader.read_line(&mut chunk)?;
+            if n == 0 {
+                break;
             }
-            i += 1;
+            total_bytes += n;
+            for &b in chunk.as_bytes() {
+                if b == b'"' {
+                    in_quotes = !in_quotes;
+                }
+            }
+            out.push_str(&chunk);
+            if !in_quotes {
+                break;
+            }
         }
-        out.push_str(&chunk);
-        if !in_quotes {
-            break;
+
+        // Trim trailing line terminator(s).
+        while out.ends_with('\n') || out.ends_with('\r') {
+            out.pop();
         }
-    }
 
-    // Trim trailing line terminator(s).
-    while out.ends_with('\n') || out.ends_with('\r') {
-        out.pop();
+        if total_bytes == 0 {
+            return Ok(0);
+        }
+        // Skip blank lines while preserving exact cumulative byte offset.
+        if out.is_empty() && !in_quotes {
+            skipped_bytes += total_bytes;
+            continue;
+        }
+        return Ok(skipped_bytes + total_bytes);
     }
-
-    // Skip blank trailing lines on EOF.
-    if total_bytes > 0 && out.is_empty() && !in_quotes {
-        return read_csv_record(reader, out);
-    }
-
-    Ok(total_bytes)
 }
 
 /// Parses RFC-4180 CSV fields supporting double-quoted values and `""` escaped quotes.

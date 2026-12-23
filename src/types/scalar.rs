@@ -125,6 +125,20 @@ impl PartialEq for ScalarValue {
     }
 }
 
+/// Total SQL ordering for `f64`: `-0.0 == 0.0`, `NaN == NaN`, and `NaN` sorts
+/// greater than `+Infinity` (matching DuckDB/PostgreSQL strict weak ordering).
+#[inline]
+pub fn cmp_f64_sql(a: f64, b: f64) -> Ordering {
+    let a = if a == 0.0 { 0.0 } else { a };
+    let b = if b == 0.0 { 0.0 } else { b };
+    match (a.is_nan(), b.is_nan()) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        (false, false) => a.partial_cmp(&b).unwrap_or(Ordering::Equal),
+    }
+}
+
 impl ScalarValue {
     pub fn is_null(&self) -> bool {
         matches!(self, ScalarValue::Null)
@@ -380,6 +394,14 @@ impl ScalarValue {
                 "cannot cast {} to {target}",
                 self.logical_type()
             ))),
+        }
+    }
+
+    /// Total SQL ordering for sorting / ranking / TopN (treats `NaN == NaN` and `NaN > +Inf`).
+    pub fn total_cmp_values(&self, other: &Self) -> Result<Ordering> {
+        match (self, other) {
+            (ScalarValue::Float64(a), ScalarValue::Float64(b)) => Ok(cmp_f64_sql(*a, *b)),
+            _ => Ok(self.partial_cmp_values(other)?.unwrap_or(Ordering::Equal)),
         }
     }
 

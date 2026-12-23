@@ -57,6 +57,9 @@ pub enum ScalarFunc {
     ExtractYear,
     ExtractMonth,
     ExtractDay,
+    Trim,
+    Length,
+    Replace,
 }
 
 impl ScalarFunc {
@@ -70,6 +73,9 @@ impl ScalarFunc {
             "EXTRACT_YEAR" => Some(Self::ExtractYear),
             "EXTRACT_MONTH" => Some(Self::ExtractMonth),
             "EXTRACT_DAY" => Some(Self::ExtractDay),
+            "TRIM" => Some(Self::Trim),
+            "LENGTH" | "CHAR_LENGTH" => Some(Self::Length),
+            "REPLACE" => Some(Self::Replace),
             _ => None,
         }
     }
@@ -84,6 +90,9 @@ impl ScalarFunc {
             Self::ExtractYear => "EXTRACT_YEAR",
             Self::ExtractMonth => "EXTRACT_MONTH",
             Self::ExtractDay => "EXTRACT_DAY",
+            Self::Trim => "TRIM",
+            Self::Length => "LENGTH",
+            Self::Replace => "REPLACE",
         }
     }
 }
@@ -438,30 +447,37 @@ fn bind_select_with_ctes(
         ctes.insert(cte.name.to_ascii_lowercase(), cte_plan);
     }
 
-    if stmt.from.is_empty() {
-        return Err(EngineError::BindError(
-            "SELECT without FROM clause is not supported".to_string(),
-        ));
-    }
-
-    // 1. Bind FROM clause (supports comma joins as left-deep CrossJoin).
-    let (mut plan, scope) = bind_table_factor(&stmt.from[0], catalog, &ctes)?;
-    let mut current_scope = scope;
-    for factor in &stmt.from[1..] {
-        let (r_plan, r_scope) = bind_table_factor(factor, catalog, &ctes)?;
-        let merged_scope = current_scope.merge(&r_scope);
-        let merged_schema = merged_scope.to_schema();
-        plan = LogicalPlan::Join {
-            join_type: JoinType::Cross,
-            on: Vec::new(),
-            residual: None,
-            build_side: BuildSide::Left,
-            schema: merged_schema,
-            left: Box::new(plan),
-            right: Box::new(r_plan),
-        };
-        current_scope = merged_scope;
-    }
+    // 1. Bind FROM clause (or single-row EmptyRelation when FROM is omitted).
+    let (mut plan, current_scope) = if stmt.from.is_empty() {
+        (
+            LogicalPlan::EmptyRelation {
+                schema: Schema::new(Vec::new()),
+            },
+            Scope {
+                columns: Vec::new(),
+            },
+        )
+    } else {
+        let (p0, s0) = bind_table_factor(&stmt.from[0], catalog, &ctes)?;
+        let mut p = p0;
+        let mut sc = s0;
+        for factor in &stmt.from[1..] {
+            let (r_plan, r_scope) = bind_table_factor(factor, catalog, &ctes)?;
+            let merged_scope = sc.merge(&r_scope);
+            let merged_schema = merged_scope.to_schema();
+            p = LogicalPlan::Join {
+                join_type: JoinType::Cross,
+                on: Vec::new(),
+                residual: None,
+                build_side: BuildSide::Left,
+                schema: merged_schema,
+                left: Box::new(p),
+                right: Box::new(r_plan),
+            };
+            sc = merged_scope;
+        }
+        (p, sc)
+    };
 
     // 2. Bind WHERE clause.
     if let Some(where_expr) = &stmt.where_clause {
@@ -1628,6 +1644,53 @@ fn bind_scalar_func(func: ScalarFunc, mut args: Vec<BoundExpr>) -> Result<BoundE
             }
             LogicalType::Int64
         }
+        ScalarFunc::Trim => {
+            if args.len() != 1 {
+                return Err(EngineError::BindError(format!(
+                    "TRIM expects exactly 1 argument, got {}",
+                    args.len()
+                )));
+            }
+            if !matches!(args[0].data_type(), LogicalType::Utf8 | LogicalType::Null) {
+                return Err(EngineError::TypeError(format!(
+                    "TRIM expects VARCHAR, got {}",
+                    args[0].data_type()
+                )));
+            }
+            LogicalType::Utf8
+        }
+        ScalarFunc::Length => {
+            if args.len() != 1 {
+                return Err(EngineError::BindError(format!(
+                    "LENGTH expects exactly 1 argument, got {}",
+                    args.len()
+                )));
+            }
+            if !matches!(args[0].data_type(), LogicalType::Utf8 | LogicalType::Null) {
+                return Err(EngineError::TypeError(format!(
+                    "LENGTH expects VARCHAR, got {}",
+                    args[0].data_type()
+                )));
+            }
+            LogicalType::Int64
+        }
+        ScalarFunc::Replace => {
+            if args.len() != 3 {
+                return Err(EngineError::BindError(format!(
+                    "REPLACE expects exactly 3 arguments, got {}",
+                    args.len()
+                )));
+            }
+            for a in &args {
+                if !matches!(a.data_type(), LogicalType::Utf8 | LogicalType::Null) {
+                    return Err(EngineError::TypeError(format!(
+                        "REPLACE expects VARCHAR arguments, got {}",
+                        a.data_type()
+                    )));
+                }
+            }
+            LogicalType::Utf8
+        }
     };
     Ok(BoundExpr::ScalarFunc {
         func,
@@ -2127,6 +2190,16 @@ fn bind_binary_op(left: BoundExpr, op: BinaryOp, right: BoundExpr) -> Result<Bou
     let rt = right.data_type();
 
     match op {
+        BinaryOp::Concat => {
+            let l = maybe_cast(left, &LogicalType::Utf8);
+            let r = maybe_cast(right, &LogicalType::Utf8);
+            Ok(BoundExpr::BinaryOp {
+                left: Box::new(l),
+                op,
+                right: Box::new(r),
+                data_type: LogicalType::Utf8,
+            })
+        }
         BinaryOp::And | BinaryOp::Or => {
             if !matches!(lt, LogicalType::Boolean | LogicalType::Null)
                 || !matches!(rt, LogicalType::Boolean | LogicalType::Null)

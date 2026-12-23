@@ -16,6 +16,9 @@ use planner::{
     PhysicalPlanner, format_logical_plan, format_physical_explain_analyze, format_physical_plan,
 };
 use sql::{Catalog, ExplainMode, Statement, bind_select, parse_sql};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 use storage::Schema;
 use types::DataChunk;
@@ -37,6 +40,48 @@ pub enum QueryResult {
     Explain(String),
 }
 
+enum StreamSource {
+    Pull(Box<dyn execution::operators::PhysicalOperator>),
+    Materialized(std::vec::IntoIter<DataChunk>),
+}
+
+/// Lazy chunk iterator returned by `Engine::execute_stream` for bounded-memory streaming export.
+pub struct QueryStream {
+    schema: Schema,
+    inner: StreamSource,
+    cancel: Option<Arc<AtomicBool>>,
+}
+
+impl QueryStream {
+    pub fn schema(&self) -> &Schema {
+        &self.schema
+    }
+}
+
+impl Iterator for QueryStream {
+    type Item = Result<DataChunk>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self
+            .cancel
+            .as_ref()
+            .is_some_and(|f| f.load(Ordering::Relaxed))
+        {
+            return Some(Err(EngineError::ExecutionError(
+                "query cancelled".to_string(),
+            )));
+        }
+        match &mut self.inner {
+            StreamSource::Pull(op) => match op.next_chunk() {
+                Ok(Some(c)) => Some(Ok(c)),
+                Ok(None) => None,
+                Err(e) => Some(Err(e)),
+            },
+            StreamSource::Materialized(iter) => iter.next().map(Ok),
+        }
+    }
+}
+
 /// Top-level embedded SQL engine facade.
 #[derive(Debug)]
 pub struct Engine {
@@ -44,6 +89,7 @@ pub struct Engine {
     engine_mode: ExecutionEngine,
     passes: Passes,
     threads: usize,
+    cancel_flag: Option<Arc<AtomicBool>>,
 }
 
 impl Default for Engine {
@@ -56,6 +102,7 @@ impl Default for Engine {
             engine_mode: ExecutionEngine::Vectorized,
             passes: Passes::ALL,
             threads: default_threads,
+            cancel_flag: None,
         }
     }
 }
@@ -71,6 +118,18 @@ impl Engine {
 
     pub fn catalog_mut(&mut self) -> &mut Catalog {
         &mut self.catalog
+    }
+
+    pub fn set_external_access(&mut self, enabled: bool) {
+        self.catalog.set_external_access(enabled);
+    }
+
+    pub fn set_allowed_dir(&mut self, dir: Option<PathBuf>) -> Result<()> {
+        self.catalog.set_allowed_dir(dir)
+    }
+
+    pub fn set_cancel_flag(&mut self, flag: Option<Arc<AtomicBool>>) {
+        self.cancel_flag = flag;
     }
 
     pub fn engine_mode(&self) -> ExecutionEngine {
@@ -98,12 +157,61 @@ impl Engine {
     }
 
     pub fn execute_sql(&mut self, sql_text: &str) -> Result<QueryResult> {
+        self.execute_sql_ref(sql_text)
+    }
+
+    /// Thread-safe `&self` execution API allowing concurrent queries over `Arc<Engine>`.
+    pub fn execute_sql_ref(&self, sql_text: &str) -> Result<QueryResult> {
         self.execute_inner(sql_text, None)
+    }
+
+    /// Executes a `SELECT` query lazily as a chunk iterator without buffering all output rows in memory.
+    pub fn execute_stream(&self, sql_text: &str) -> Result<QueryStream> {
+        let stmt = parse_sql(sql_text)?;
+        let Statement::Select(select) = stmt else {
+            return Err(EngineError::BindError(
+                "execute_stream only supports SELECT statements".to_string(),
+            ));
+        };
+        let logical = self.passes.apply(bind_select(&select, &self.catalog)?);
+        let cancel_ref = self.cancel_flag.as_deref();
+        if self.engine_mode == ExecutionEngine::Vectorized {
+            if self.threads > 1
+                && let Some((schema, chunks, _)) = execution::pipeline::scheduler::run_parallel(
+                    &logical,
+                    self.threads,
+                    None,
+                    cancel_ref,
+                )?
+            {
+                return Ok(QueryStream {
+                    schema,
+                    inner: StreamSource::Materialized(chunks.into_iter()),
+                    cancel: self.cancel_flag.clone(),
+                });
+            }
+            let mut root = PhysicalPlanner::plan(&logical)?;
+            let schema = root.schema().clone();
+            root.open()?;
+            Ok(QueryStream {
+                schema,
+                inner: StreamSource::Pull(root),
+                cancel: self.cancel_flag.clone(),
+            })
+        } else {
+            let (schema, chunks) = run_rows(&logical, None)?;
+            Ok(QueryStream {
+                schema,
+                inner: StreamSource::Materialized(chunks.into_iter()),
+                cancel: self.cancel_flag.clone(),
+            })
+        }
     }
 
     fn execute_inner(&self, sql_text: &str, mut profile: Option<&mut Profile>) -> Result<QueryResult> {
         let t0 = Instant::now();
         let stmt = parse_sql(sql_text)?;
+        let cancel_ref = self.cancel_flag.as_deref();
 
         match stmt {
             Statement::Select(select) => {
@@ -119,6 +227,7 @@ impl Engine {
                                     &logical,
                                     self.threads,
                                     profile.as_deref_mut(),
+                                    cancel_ref,
                                 )?
                         {
                             return Ok(QueryResult::Rows {
@@ -132,6 +241,11 @@ impl Engine {
                         root.open()?;
                         let mut chunks = Vec::new();
                         while let Some(chunk) = root.next_chunk()? {
+                            if cancel_ref.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                                return Err(EngineError::ExecutionError(
+                                    "query cancelled".to_string(),
+                                ));
+                            }
                             chunks.push(chunk);
                         }
                         if let Some(trace) = profile {

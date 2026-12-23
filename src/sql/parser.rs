@@ -22,14 +22,36 @@ pub fn parse_sql(sql: &str) -> Result<Statement> {
     Ok(stmt)
 }
 
+const MAX_PARSE_DEPTH: usize = 48;
+
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    depth: usize,
 }
 
 impl Parser {
     fn new(tokens: Vec<Token>) -> Self {
-        Self { tokens, pos: 0 }
+        Self {
+            tokens,
+            pos: 0,
+            depth: 0,
+        }
+    }
+
+    fn enter_depth(&mut self, span: Span) -> Result<()> {
+        if self.depth >= MAX_PARSE_DEPTH {
+            return Err(EngineError::ParseError {
+                message: format!("maximum SQL nesting depth ({MAX_PARSE_DEPTH}) exceeded"),
+                span,
+            });
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
+    fn leave_depth(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
     }
 
     fn peek(&self) -> &Token {
@@ -134,6 +156,14 @@ impl Parser {
     }
 
     fn parse_select(&mut self) -> Result<SelectStmt> {
+        let start_span = self.peek().span;
+        self.enter_depth(start_span)?;
+        let res = self.parse_select_inner();
+        self.leave_depth();
+        res
+    }
+
+    fn parse_select_inner(&mut self) -> Result<SelectStmt> {
         let mut ctes = Vec::new();
         if self.match_keyword(Keyword::With) {
             loop {
@@ -517,6 +547,7 @@ impl Parser {
             TokenKind::GtEq => Some((BinaryOp::GtEq, 40, 41)),
             TokenKind::Plus => Some((BinaryOp::Add, 50, 51)),
             TokenKind::Minus => Some((BinaryOp::Sub, 50, 51)),
+            TokenKind::Concat => Some((BinaryOp::Concat, 50, 51)),
             TokenKind::Star => Some((BinaryOp::Mul, 60, 61)),
             TokenKind::Slash => Some((BinaryOp::Div, 60, 61)),
             TokenKind::Percent => Some((BinaryOp::Mod, 60, 61)),
@@ -526,6 +557,13 @@ impl Parser {
 
     fn parse_prefix(&mut self) -> Result<Expr> {
         let tok = self.peek().clone();
+        self.enter_depth(tok.span)?;
+        let res = self.parse_prefix_inner(tok);
+        self.leave_depth();
+        res
+    }
+
+    fn parse_prefix_inner(&mut self, tok: Token) -> Result<Expr> {
         match tok.kind {
             TokenKind::Keyword(Keyword::Not) => {
                 self.advance();

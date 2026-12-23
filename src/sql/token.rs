@@ -154,6 +154,7 @@ pub enum TokenKind {
     Star,
     Slash,
     Percent,
+    Concat,
     Dot,
     Comma,
     LParen,
