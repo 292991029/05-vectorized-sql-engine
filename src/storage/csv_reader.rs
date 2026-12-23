@@ -1,0 +1,586 @@
+use crate::error::{EngineError, Result};
+use crate::storage::schema::{ColumnDef, Schema};
+use crate::types::{
+    ColumnVector, DataChunk, FlatData, IntervalValue, LogicalType, StringBuffer, VECTOR_SIZE,
+    ValidityMask, parse_date32, parse_decimal_str, rescale_decimal,
+};
+use std::fs::File;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+
+const CSV_BUF_CAPACITY: usize = 4 * 1024 * 1024;
+const INFER_SAMPLE_ROWS: usize = 1000;
+
+#[derive(Debug, Clone)]
+pub struct CsvTableSource {
+    pub path: PathBuf,
+    pub schema: Schema,
+    pub has_header: bool,
+    pub delimiter: u8,
+    pub estimated_rows: Option<u64>,
+}
+
+impl CsvTableSource {
+    pub fn open(path: impl Into<PathBuf>) -> Result<Self> {
+        let path = path.into();
+        let meta = std::fs::metadata(&path)?;
+        let file_size = meta.len();
+        let file = File::open(&path)?;
+        let mut reader = BufReader::with_capacity(CSV_BUF_CAPACITY, file);
+        let delimiter = b',';
+
+        let mut line_buf = String::new();
+        let header_bytes = read_csv_record(&mut reader, &mut line_buf)?;
+        if header_bytes == 0 {
+            return Err(EngineError::StorageError(format!(
+                "CSV file '{}' is empty",
+                path.display()
+            )));
+        }
+
+        let headers = parse_csv_fields(&line_buf, delimiter)?;
+        let num_cols = headers.len();
+        let mut inferred: Vec<Option<LogicalType>> = vec![None; num_cols];
+        let mut sample_rows: u64 = 0;
+        let mut sample_bytes: u64 = 0;
+
+        while sample_rows < INFER_SAMPLE_ROWS as u64 {
+            let n = read_csv_record(&mut reader, &mut line_buf)?;
+            if n == 0 {
+                break;
+            }
+            sample_bytes += n as u64;
+            let fields = parse_csv_fields(&line_buf, delimiter)?;
+            for (i, field) in fields.iter().enumerate().take(num_cols) {
+                let trimmed = field.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let cell_ty = infer_cell_type(trimmed);
+                inferred[i] = Some(match &inferred[i] {
+                    None => cell_ty,
+                    Some(prev) => widen_inferred_type(prev, &cell_ty),
+                });
+            }
+            sample_rows += 1;
+        }
+
+        let columns = headers
+            .into_iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let ty = inferred[i].clone().unwrap_or(LogicalType::Utf8);
+                ColumnDef::new(name.trim().to_string(), ty, true)
+            })
+            .collect();
+
+        let estimated_rows = if sample_rows > 0 && sample_bytes > 0 {
+            let data_bytes = file_size.saturating_sub(header_bytes as u64);
+            let avg = (sample_bytes as f64) / (sample_rows as f64);
+            Some(((data_bytes as f64) / avg).round() as u64)
+        } else {
+            Some(0)
+        };
+
+        Ok(Self {
+            path,
+            schema: Schema::new(columns),
+            has_header: true,
+            delimiter,
+            estimated_rows,
+        })
+    }
+
+    pub fn scan(&self, projection: Option<Vec<usize>>) -> Result<CsvBatchReader> {
+        CsvBatchReader::new(self, projection)
+    }
+}
+
+pub struct CsvBatchReader {
+    reader: BufReader<File>,
+    delimiter: u8,
+    projected_indices: Vec<usize>,
+    projected_schema: Schema,
+    line_buf: String,
+    eof: bool,
+    path_display: String,
+}
+
+impl CsvBatchReader {
+    pub fn new(source: &CsvTableSource, projection: Option<Vec<usize>>) -> Result<Self> {
+        let projected_indices = projection.unwrap_or_else(|| (0..source.schema.len()).collect());
+        let projected_schema = source.schema.project(&projected_indices)?;
+
+        let file = File::open(&source.path)?;
+        let mut reader = BufReader::with_capacity(CSV_BUF_CAPACITY, file);
+        let mut line_buf = String::new();
+        if source.has_header {
+            let _ = read_csv_record(&mut reader, &mut line_buf)?;
+        }
+
+        Ok(Self {
+            reader,
+            delimiter: source.delimiter,
+            projected_indices,
+            projected_schema,
+            line_buf,
+            eof: false,
+            path_display: source.path.display().to_string(),
+        })
+    }
+
+    pub fn schema(&self) -> &Schema {
+        &self.projected_schema
+    }
+
+    pub fn next_chunk(&mut self) -> Result<Option<DataChunk>> {
+        if self.eof {
+            return Ok(None);
+        }
+
+        let mut builders: Vec<ColBuilder> = self
+            .projected_schema
+            .columns
+            .iter()
+            .map(|c| ColBuilder::new(c.data_type.clone()))
+            .collect();
+
+        let mut row_count = 0usize;
+        while row_count < VECTOR_SIZE {
+            let n = read_csv_record(&mut self.reader, &mut self.line_buf)?;
+            if n == 0 {
+                self.eof = true;
+                break;
+            }
+            let fields = parse_csv_fields(&self.line_buf, self.delimiter)?;
+            for (out_idx, &src_idx) in self.projected_indices.iter().enumerate() {
+                let raw = fields.get(src_idx).map(String::as_str).unwrap_or("");
+                builders[out_idx]
+                    .push_str(raw.trim(), row_count)
+                    .map_err(|e| {
+                        EngineError::StorageError(format!(
+                            "CSV '{}' col '{}' row {}: {e}",
+                            self.path_display, self.projected_schema.columns[out_idx].name, row_count
+                        ))
+                    })?;
+            }
+            row_count += 1;
+        }
+
+        if row_count == 0 {
+            return Ok(None);
+        }
+
+        let cols = builders.into_iter().map(|b| b.finish(row_count)).collect();
+        Ok(Some(DataChunk::new(cols, row_count)?))
+    }
+}
+
+enum ColBuilder {
+    Bool(Vec<u8>, ValidityMask),
+    Int32(Vec<i32>, ValidityMask),
+    Int64(Vec<i64>, ValidityMask),
+    Float64(Vec<f64>, ValidityMask),
+    Decimal64(Vec<i64>, u8, u8, ValidityMask),
+    Date32(Vec<i32>, ValidityMask),
+    Interval(Vec<IntervalValue>, ValidityMask),
+    Utf8(StringBuffer, ValidityMask),
+    Null(usize),
+}
+
+impl ColBuilder {
+    fn new(ty: LogicalType) -> Self {
+        match ty {
+            LogicalType::Boolean => Self::Bool(Vec::with_capacity(VECTOR_SIZE), ValidityMask::all_valid()),
+            LogicalType::Int32 => Self::Int32(Vec::with_capacity(VECTOR_SIZE), ValidityMask::all_valid()),
+            LogicalType::Int64 => Self::Int64(Vec::with_capacity(VECTOR_SIZE), ValidityMask::all_valid()),
+            LogicalType::Float64 => Self::Float64(Vec::with_capacity(VECTOR_SIZE), ValidityMask::all_valid()),
+            LogicalType::Decimal64 { precision, scale } => Self::Decimal64(
+                Vec::with_capacity(VECTOR_SIZE),
+                precision,
+                scale,
+                ValidityMask::all_valid(),
+            ),
+            LogicalType::Date32 => Self::Date32(Vec::with_capacity(VECTOR_SIZE), ValidityMask::all_valid()),
+            LogicalType::Interval => {
+                Self::Interval(Vec::with_capacity(VECTOR_SIZE), ValidityMask::all_valid())
+            }
+            LogicalType::Utf8 => Self::Utf8(
+                StringBuffer::with_capacity(VECTOR_SIZE, VECTOR_SIZE * 8),
+                ValidityMask::all_valid(),
+            ),
+            LogicalType::Null => Self::Null(0),
+        }
+    }
+
+    fn push_str(&mut self, s: &str, row_idx: usize) -> Result<()> {
+        let is_null = s.is_empty();
+        match self {
+            Self::Bool(v, m) => {
+                if is_null {
+                    v.push(0);
+                    m.set_null(row_idx);
+                } else {
+                    match s.to_ascii_lowercase().as_str() {
+                        "true" | "t" | "1" | "yes" => v.push(1),
+                        "false" | "f" | "0" | "no" => v.push(0),
+                        _ => return Err(EngineError::TypeError(format!("invalid boolean '{s}'"))),
+                    }
+                }
+            }
+            Self::Int32(v, m) => {
+                if is_null {
+                    v.push(0);
+                    m.set_null(row_idx);
+                } else {
+                    let parsed = s
+                        .parse::<i32>()
+                        .map_err(|_| EngineError::TypeError(format!("invalid INT32 '{s}'")))?;
+                    v.push(parsed);
+                }
+            }
+            Self::Int64(v, m) => {
+                if is_null {
+                    v.push(0);
+                    m.set_null(row_idx);
+                } else {
+                    let parsed = s
+                        .parse::<i64>()
+                        .map_err(|_| EngineError::TypeError(format!("invalid INT64 '{s}'")))?;
+                    v.push(parsed);
+                }
+            }
+            Self::Float64(v, m) => {
+                if is_null {
+                    v.push(0.0);
+                    m.set_null(row_idx);
+                } else {
+                    let parsed = s
+                        .parse::<f64>()
+                        .map_err(|_| EngineError::TypeError(format!("invalid FLOAT64 '{s}'")))?;
+                    v.push(parsed);
+                }
+            }
+            Self::Decimal64(v, _p, target_scale, m) => {
+                if is_null {
+                    v.push(0);
+                    m.set_null(row_idx);
+                } else {
+                    let (raw, _prec, fs) = parse_decimal_str(s)?;
+                    let scaled = rescale_decimal(raw, fs, *target_scale)?;
+                    v.push(scaled);
+                }
+            }
+            Self::Date32(v, m) => {
+                if is_null {
+                    v.push(0);
+                    m.set_null(row_idx);
+                } else {
+                    v.push(parse_date32(s)?);
+                }
+            }
+            Self::Interval(v, m) => {
+                if is_null {
+                    v.push(IntervalValue::from_days(0));
+                    m.set_null(row_idx);
+                } else {
+                    return Err(EngineError::TypeError(format!(
+                        "cannot parse CSV interval '{s}'"
+                    )));
+                }
+            }
+            Self::Utf8(buf, m) => {
+                if is_null {
+                    buf.push_empty();
+                    m.set_null(row_idx);
+                } else {
+                    buf.push(s);
+                }
+            }
+            Self::Null(n) => {
+                *n += 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(self, len: usize) -> ColumnVector {
+        match self {
+            Self::Bool(v, mut m) => {
+                m.compact(len);
+                ColumnVector::flat(LogicalType::Boolean, FlatData::Bool(v), m)
+            }
+            Self::Int32(v, mut m) => {
+                m.compact(len);
+                ColumnVector::flat(LogicalType::Int32, FlatData::Int32(v), m)
+            }
+            Self::Int64(v, mut m) => {
+                m.compact(len);
+                ColumnVector::flat(LogicalType::Int64, FlatData::Int64(v), m)
+            }
+            Self::Float64(v, mut m) => {
+                m.compact(len);
+                ColumnVector::flat(LogicalType::Float64, FlatData::Float64(v), m)
+            }
+            Self::Decimal64(v, precision, scale, mut m) => {
+                m.compact(len);
+                ColumnVector::flat(
+                    LogicalType::Decimal64 { precision, scale },
+                    FlatData::Decimal64(v),
+                    m,
+                )
+            }
+            Self::Date32(v, mut m) => {
+                m.compact(len);
+                ColumnVector::flat(LogicalType::Date32, FlatData::Date32(v), m)
+            }
+            Self::Interval(v, mut m) => {
+                m.compact(len);
+                ColumnVector::flat(LogicalType::Interval, FlatData::Interval(v), m)
+            }
+            Self::Utf8(buf, mut m) => {
+                m.compact(len);
+                ColumnVector::flat(LogicalType::Utf8, FlatData::Utf8(buf), m)
+            }
+            Self::Null(n) => ColumnVector::flat(LogicalType::Null, FlatData::Null(n), ValidityMask::all_valid()),
+        }
+    }
+}
+
+/// Reads a single logical CSV record handling `\n`, `\r\n`, and quoted embedded newlines.
+/// Returns total bytes read (`0` on EOF).
+fn read_csv_record(reader: &mut BufReader<File>, out: &mut String) -> Result<usize> {
+    out.clear();
+    let mut total_bytes = 0usize;
+    let mut in_quotes = false;
+    loop {
+        let mut chunk = String::new();
+        let n = reader.read_line(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        total_bytes += n;
+        let bytes = chunk.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'"' {
+                in_quotes = !in_quotes;
+            }
+            i += 1;
+        }
+        out.push_str(&chunk);
+        if !in_quotes {
+            break;
+        }
+    }
+
+    // Trim trailing line terminator(s).
+    while out.ends_with('\n') || out.ends_with('\r') {
+        out.pop();
+    }
+
+    // Skip blank trailing lines on EOF.
+    if total_bytes > 0 && out.is_empty() && !in_quotes {
+        return read_csv_record(reader, out);
+    }
+
+    Ok(total_bytes)
+}
+
+/// Parses RFC-4180 CSV fields supporting double-quoted values and `""` escaped quotes.
+pub fn parse_csv_fields(line: &str, delimiter: u8) -> Result<Vec<String>> {
+    let bytes = line.as_bytes();
+    let mut fields = Vec::new();
+    let mut i = 0usize;
+    let len = bytes.len();
+
+    loop {
+        if i < len && bytes[i] == b'"' {
+            // Quoted field
+            i += 1;
+            let mut val = String::new();
+            let mut closed = false;
+            while i < len {
+                if bytes[i] == b'"' {
+                    if i + 1 < len && bytes[i + 1] == b'"' {
+                        val.push('"');
+                        i += 2;
+                    } else {
+                        i += 1;
+                        closed = true;
+                        break;
+                    }
+                } else {
+                    let ch = line[i..].chars().next().ok_or_else(|| {
+                        EngineError::StorageError("invalid UTF-8 in CSV field".to_string())
+                    })?;
+                    val.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+            if !closed {
+                return Err(EngineError::StorageError(format!(
+                    "unterminated quoted CSV field in line: {line}"
+                )));
+            }
+            fields.push(val);
+            if i < len && bytes[i] == delimiter {
+                i += 1;
+                if i == len {
+                    fields.push(String::new());
+                    break;
+                }
+            } else {
+                break;
+            }
+        } else {
+            let start = i;
+            while i < len && bytes[i] != delimiter {
+                i += 1;
+            }
+            fields.push(line[start..i].to_string());
+            if i < len && bytes[i] == delimiter {
+                i += 1;
+                if i == len {
+                    fields.push(String::new());
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    Ok(fields)
+}
+
+fn infer_cell_type(s: &str) -> LogicalType {
+    match s.to_ascii_lowercase().as_str() {
+        "true" | "false" => return LogicalType::Boolean,
+        _ => {}
+    }
+    if s.parse::<i64>().is_ok() {
+        return LogicalType::Int64;
+    }
+    if s.contains('.')
+        && let Ok((_v, p, sc)) = parse_decimal_str(s)
+    {
+        return LogicalType::Decimal64 {
+            precision: p,
+            scale: sc,
+        };
+    }
+    if (s.contains('e') || s.contains('E')) && s.parse::<f64>().is_ok() {
+        return LogicalType::Float64;
+    }
+    if s.len() == 10 && parse_date32(s).is_ok() {
+        return LogicalType::Date32;
+    }
+    LogicalType::Utf8
+}
+
+fn widen_inferred_type(a: &LogicalType, b: &LogicalType) -> LogicalType {
+    if a == b {
+        return a.clone();
+    }
+    match (a, b) {
+        (LogicalType::Utf8, _) | (_, LogicalType::Utf8) => LogicalType::Utf8,
+        (LogicalType::Int64, LogicalType::Decimal64 { precision, scale })
+        | (LogicalType::Decimal64 { precision, scale }, LogicalType::Int64) => {
+            LogicalType::Decimal64 {
+                precision: (*precision).max(15).min(18),
+                scale: *scale,
+            }
+        }
+        (
+            LogicalType::Decimal64 {
+                precision: p1,
+                scale: s1,
+            },
+            LogicalType::Decimal64 {
+                precision: p2,
+                scale: s2,
+            },
+        ) => {
+            let scale = (*s1).max(*s2);
+            let int1 = p1.saturating_sub(*s1);
+            let int2 = p2.saturating_sub(*s2);
+            let precision = int1.max(int2).saturating_add(scale).min(18);
+            LogicalType::Decimal64 { precision, scale }
+        }
+        (LogicalType::Float64, LogicalType::Int64 | LogicalType::Decimal64 { .. })
+        | (LogicalType::Int64 | LogicalType::Decimal64 { .. }, LogicalType::Float64) => {
+            LogicalType::Float64
+        }
+        _ => LogicalType::Utf8,
+    }
+}
+
+/// Convenience helper returning the filename stem as a default table name.
+pub fn default_table_name(path: &Path) -> String {
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("table")
+        .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::ScalarValue;
+    use std::io::Write;
+    use tempfile::NamedTempFile;
+
+    #[test]
+    fn test_csv_crlf_quotes_nulls_and_inference() {
+        let mut tmp = NamedTempFile::new().unwrap();
+        write!(
+            tmp,
+            "id,price,dt,note,flag\r\n\
+             1,12.50,1994-01-01,\"hello, \"\"world\"\"\",true\r\n\
+             2,,1995-03-15,,false\r\n\
+             3,100,1996-02-29,plain,true\r\n"
+        )
+        .unwrap();
+
+        let source = CsvTableSource::open(tmp.path()).unwrap();
+        assert_eq!(source.schema.columns[0].data_type, LogicalType::Int64);
+        assert_eq!(
+            source.schema.columns[1].data_type,
+            LogicalType::Decimal64 {
+                precision: 15,
+                scale: 2
+            }
+        );
+        assert_eq!(source.schema.columns[2].data_type, LogicalType::Date32);
+        assert_eq!(source.schema.columns[3].data_type, LogicalType::Utf8);
+        assert_eq!(source.schema.columns[4].data_type, LogicalType::Boolean);
+
+        // Read with projection [0, 3]
+        let mut reader = source.scan(Some(vec![0, 3])).unwrap();
+        let chunk = reader.next_chunk().unwrap().unwrap();
+        assert_eq!(chunk.len(), 3);
+        assert_eq!(chunk.value_at(0, 0), ScalarValue::Int64(1));
+        assert_eq!(chunk.value_at(1, 0), ScalarValue::Utf8("hello, \"world\"".to_string()));
+        assert_eq!(chunk.value_at(1, 1), ScalarValue::Null);
+        assert_eq!(chunk.value_at(1, 2), ScalarValue::Utf8("plain".to_string()));
+        assert!(reader.next_chunk().unwrap().is_none());
+    }
+
+    #[test]
+    fn test_csv_multi_batch() {
+        let mut tmp = NamedTempFile::new().unwrap();
+        writeln!(tmp, "x,y").unwrap();
+        for i in 0..2500 {
+            writeln!(tmp, "{i},row_{i}").unwrap();
+        }
+        let source = CsvTableSource::open(tmp.path()).unwrap();
+        let mut reader = source.scan(None).unwrap();
+        let c1 = reader.next_chunk().unwrap().unwrap();
+        let c2 = reader.next_chunk().unwrap().unwrap();
+        assert_eq!(c1.len(), VECTOR_SIZE);
+        assert_eq!(c2.len(), 2500 - VECTOR_SIZE);
+        assert_eq!(c2.value_at(0, 0), ScalarValue::Int64(VECTOR_SIZE as i64));
+        assert!(reader.next_chunk().unwrap().is_none());
+    }
+}
