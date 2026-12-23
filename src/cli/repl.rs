@@ -124,19 +124,35 @@ fn handle_meta_command<W: Write>(
         }
         ".register" => {
             if parts.len() < 3 {
-                writeln!(output, "Usage: .register <name> <path>")?;
+                writeln!(output, "Usage: .register <name> <path> [--schema <col:type,...>]")?;
             } else {
                 let name = parts[1];
-                let path = cmd
+                let rest = cmd
                     .strip_prefix(parts[0])
                     .map(str::trim_start)
-                    .and_then(|rest| rest.strip_prefix(name))
+                    .and_then(|r| r.strip_prefix(name))
                     .map(str::trim)
                     .unwrap_or(parts[2]);
-                let clean_path = path.trim_matches('"').trim_matches('\'');
-                match engine.catalog_mut().register_file(name, Path::new(clean_path)) {
-                    Ok(()) => writeln!(output, "Registered table '{name}' from {clean_path}")?,
-                    Err(e) => writeln!(output, "Error: {e}")?,
+                if let Some((path_part, schema_part)) = rest.split_once("--schema") {
+                    let clean_path = path_part.trim().trim_matches('"').trim_matches('\'');
+                    let schema_spec = schema_part.trim().trim_matches('"').trim_matches('\'');
+                    match crate::storage::parse_schema_spec(schema_spec).and_then(|s| {
+                        engine
+                            .catalog_mut()
+                            .register_csv_with_schema(name, Path::new(clean_path), s)
+                    }) {
+                        Ok(()) => writeln!(
+                            output,
+                            "Registered table '{name}' from {clean_path} (explicit schema)"
+                        )?,
+                        Err(e) => writeln!(output, "Error: {e}")?,
+                    }
+                } else {
+                    let clean_path = rest.trim_matches('"').trim_matches('\'');
+                    match engine.catalog_mut().register_file(name, Path::new(clean_path)) {
+                        Ok(()) => writeln!(output, "Registered table '{name}' from {clean_path}")?,
+                        Err(e) => writeln!(output, "Error: {e}")?,
+                    }
                 }
             }
         }

@@ -1,3 +1,4 @@
+pub mod column_store;
 pub mod expr_eval;
 pub mod hash;
 pub mod metrics;

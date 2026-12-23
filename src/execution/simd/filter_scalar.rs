@@ -347,7 +347,8 @@ pub fn filter_f64_with_sel(
     }
 }
 
-/// Zero-allocation byte-slice equality filter on contiguous `StringBuffer`.
+/// Zero-allocation byte-slice equality filter on 16-byte `GermanString` views.
+/// Strings <= 12 bytes never touch the byte arena.
 pub fn filter_utf8_eq_with_sel(
     buf: &StringBuffer,
     sel: Option<&[u32]>,
@@ -357,25 +358,20 @@ pub fn filter_utf8_eq_with_sel(
     out: &mut Vec<u32>,
 ) {
     out.clear();
-    let data = &buf.data;
-    let offsets = &buf.offsets;
+    let views = &buf.views;
+    let arena = &buf.arena;
     match sel {
         Some(indices) => {
             for (pos, &phys) in indices.iter().enumerate() {
-                let pi = phys as usize;
-                let s = offsets[pi] as usize;
-                let e = offsets[pi + 1] as usize;
-                let eq = &data[s..e] == rhs;
+                let eq = views[phys as usize].eq_bytes(arena, rhs);
                 if eq != negated {
                     out.push(pos as u32);
                 }
             }
         }
         None => {
-            for row in 0..len {
-                let s = offsets[row] as usize;
-                let e = offsets[row + 1] as usize;
-                let eq = &data[s..e] == rhs;
+            for (row, view) in views.iter().take(len).enumerate() {
+                let eq = view.eq_bytes(arena, rhs);
                 if eq != negated {
                     out.push(row as u32);
                 }

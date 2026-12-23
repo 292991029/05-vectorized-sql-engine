@@ -5,7 +5,7 @@ use crate::types::{
     ValidityMask, parse_date32, parse_decimal_str, rescale_decimal,
 };
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 const CSV_BUF_CAPACITY: usize = 4 * 1024 * 1024;
@@ -177,8 +177,43 @@ impl CsvTableSource {
         })
     }
 
+    /// Opens a CSV with an explicit schema, completely bypassing sample inference
+    /// and the full-file decimal scale rescan.
+    pub fn open_with_schema(
+        path: impl Into<PathBuf>,
+        schema: Schema,
+        has_header: bool,
+    ) -> Result<Self> {
+        let path = path.into();
+        let meta = std::fs::metadata(&path)?;
+        let file_size = meta.len();
+        let estimated_rows = Some((file_size / 32).max(1));
+        Ok(Self {
+            path,
+            schema,
+            has_header,
+            delimiter: b',',
+            estimated_rows,
+        })
+    }
+
+    pub fn file_size(&self) -> Result<u64> {
+        Ok(std::fs::metadata(&self.path)?.len())
+    }
+
     pub fn scan(&self, projection: Option<Vec<usize>>) -> Result<CsvBatchReader> {
         CsvBatchReader::new(self, projection)
+    }
+
+    /// Scans records whose starting byte offset lies within `[start_byte, end_byte)`.
+    /// Used by parallel CSV Morsel workers.
+    pub fn scan_byte_range(
+        &self,
+        start_byte: u64,
+        end_byte: u64,
+        projection: Option<Vec<usize>>,
+    ) -> Result<CsvBatchReader> {
+        CsvBatchReader::new_byte_range(self, start_byte, end_byte, projection)
     }
 }
 
@@ -188,6 +223,8 @@ pub struct CsvBatchReader {
     projected_indices: Vec<usize>,
     projected_schema: Schema,
     line_buf: String,
+    pos: u64,
+    end_byte: Option<u64>,
     eof: bool,
     path_display: String,
 }
@@ -200,8 +237,9 @@ impl CsvBatchReader {
         let file = File::open(&source.path)?;
         let mut reader = BufReader::with_capacity(CSV_BUF_CAPACITY, file);
         let mut line_buf = String::new();
+        let mut pos = 0_u64;
         if source.has_header {
-            let _ = read_csv_record(&mut reader, &mut line_buf)?;
+            pos += read_csv_record(&mut reader, &mut line_buf)? as u64;
         }
 
         Ok(Self {
@@ -210,7 +248,65 @@ impl CsvBatchReader {
             projected_indices,
             projected_schema,
             line_buf,
+            pos,
+            end_byte: None,
             eof: false,
+            path_display: source.path.display().to_string(),
+        })
+    }
+
+    pub fn new_byte_range(
+        source: &CsvTableSource,
+        start_byte: u64,
+        end_byte: u64,
+        projection: Option<Vec<usize>>,
+    ) -> Result<Self> {
+        let projected_indices = projection.unwrap_or_else(|| (0..source.schema.len()).collect());
+        let projected_schema = source.schema.project(&projected_indices)?;
+
+        let mut file = File::open(&source.path)?;
+        let mut pos = start_byte;
+        if start_byte > 0 {
+            // Seek to `start_byte - 1` so if `start_byte` starts right after '\n',
+            // we discard just that '\n' and do NOT accidentally skip the next full line!
+            file.seek(SeekFrom::Start(start_byte - 1))?;
+            pos = start_byte - 1;
+        }
+        let mut reader = BufReader::with_capacity(CSV_BUF_CAPACITY, file);
+        let mut line_buf = String::new();
+        if start_byte == 0 {
+            if source.has_header {
+                pos += read_csv_record(&mut reader, &mut line_buf)? as u64;
+            }
+        } else {
+            let mut skip = Vec::new();
+            let n = reader.read_until(b'\n', &mut skip)?;
+            if n == 0 {
+                return Ok(Self {
+                    reader,
+                    delimiter: source.delimiter,
+                    projected_indices,
+                    projected_schema,
+                    line_buf,
+                    pos,
+                    end_byte: Some(end_byte),
+                    eof: true,
+                    path_display: source.path.display().to_string(),
+                });
+            }
+            pos += n as u64;
+        }
+
+        let eof = pos >= end_byte;
+        Ok(Self {
+            reader,
+            delimiter: source.delimiter,
+            projected_indices,
+            projected_schema,
+            line_buf,
+            pos,
+            end_byte: Some(end_byte),
+            eof,
             path_display: source.path.display().to_string(),
         })
     }
@@ -233,11 +329,18 @@ impl CsvBatchReader {
 
         let mut row_count = 0usize;
         while row_count < VECTOR_SIZE {
+            if let Some(end) = self.end_byte
+                && self.pos >= end
+            {
+                self.eof = true;
+                break;
+            }
             let n = read_csv_record(&mut self.reader, &mut self.line_buf)?;
             if n == 0 {
                 self.eof = true;
                 break;
             }
+            self.pos += n as u64;
             let fields = parse_csv_fields(&self.line_buf, self.delimiter)?;
             for (out_idx, &src_idx) in self.projected_indices.iter().enumerate() {
                 let raw = fields.get(src_idx).map(String::as_str).unwrap_or("");
@@ -634,6 +737,86 @@ fn widen_inferred_type(a: &LogicalType, b: &LogicalType) -> LogicalType {
             LogicalType::Float64
         }
         _ => LogicalType::Utf8,
+    }
+}
+
+/// Parses an explicit schema spec like `"id:int64,price:decimal(15,2),dt:date,name:varchar"`.
+pub fn parse_schema_spec(spec: &str) -> Result<Schema> {
+    let mut columns = Vec::new();
+    let mut chars = spec.trim();
+    while !chars.is_empty() {
+        // Split at top-level comma (ignore comma inside decimal(p,s))
+        let mut depth = 0usize;
+        let mut split_at = chars.len();
+        for (idx, b) in chars.bytes().enumerate() {
+            match b {
+                b'(' => depth += 1,
+                b')' => depth = depth.saturating_sub(1),
+                b',' if depth == 0 => {
+                    split_at = idx;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let item = chars[..split_at].trim();
+        chars = if split_at < chars.len() {
+            chars[split_at + 1..].trim()
+        } else {
+            ""
+        };
+        if item.is_empty() {
+            continue;
+        }
+        let (name, ty_str) = item.split_once(':').ok_or_else(|| {
+            EngineError::StorageError(format!(
+                "invalid schema item '{item}', expected <name>:<type>"
+            ))
+        })?;
+        let name = name.trim();
+        let ty = parse_schema_type(ty_str.trim())?;
+        columns.push(ColumnDef::new(name.to_string(), ty, true));
+    }
+    if columns.is_empty() {
+        return Err(EngineError::StorageError("empty schema specification".to_string()));
+    }
+    Ok(Schema::new(columns))
+}
+
+fn parse_schema_type(s: &str) -> Result<LogicalType> {
+    let lower = s.to_ascii_lowercase();
+    if let Some(inner) = lower
+        .strip_prefix("decimal(")
+        .or_else(|| lower.strip_prefix("numeric("))
+        .and_then(|r| r.strip_suffix(')'))
+    {
+        let (p_str, s_str) = inner.split_once(',').unwrap_or((inner, "0"));
+        let p = p_str.trim().parse::<u8>().map_err(|_| {
+            EngineError::StorageError(format!("invalid decimal precision in '{s}'"))
+        })?;
+        let sc = s_str.trim().parse::<u8>().map_err(|_| {
+            EngineError::StorageError(format!("invalid decimal scale in '{s}'"))
+        })?;
+        if p == 0 || p > 18 || sc > p {
+            return Err(EngineError::StorageError(format!(
+                "DECIMAL({p},{sc}) out of supported Decimal64 bounds (1 <= p <= 18, s <= p)"
+            )));
+        }
+        return Ok(LogicalType::Decimal64 {
+            precision: p,
+            scale: sc,
+        });
+    }
+    match lower.as_str() {
+        "bool" | "boolean" => Ok(LogicalType::Boolean),
+        "int" | "int32" | "integer" => Ok(LogicalType::Int32),
+        "bigint" | "int64" | "long" => Ok(LogicalType::Int64),
+        "float" | "float64" | "double" => Ok(LogicalType::Float64),
+        "date" | "date32" => Ok(LogicalType::Date32),
+        "varchar" | "text" | "string" | "utf8" => Ok(LogicalType::Utf8),
+        _ => Err(EngineError::StorageError(format!(
+            "unsupported type '{s}' in schema specification"
+        ))),
     }
 }
 

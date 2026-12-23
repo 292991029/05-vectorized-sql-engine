@@ -18,4 +18,4 @@ pub use temporal::{
     days_in_month, format_date32, is_leap_year, parse_date32,
 };
 pub use validity::ValidityMask;
-pub use vector::{ColumnVector, FlatData, StringBuffer};
+pub use vector::{ColumnVector, FlatData, GermanString, StringBuffer};

@@ -72,6 +72,18 @@ impl Catalog {
         Ok(())
     }
 
+    pub fn register_csv_with_schema(
+        &mut self,
+        name: impl Into<String>,
+        path: &Path,
+        schema: Schema,
+    ) -> Result<()> {
+        let name = name.into();
+        let source = TableSource::Csv(CsvTableSource::open_with_schema(path, schema, true)?);
+        self.tables.insert(name.to_ascii_lowercase(), source);
+        Ok(())
+    }
+
     pub fn register_dir(&mut self, dir: &Path) -> Result<usize> {
         let mut count = 0usize;
         for entry in std::fs::read_dir(dir)? {

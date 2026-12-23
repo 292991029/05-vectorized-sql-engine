@@ -39,6 +39,36 @@ fn main() {
                     std::process::exit(1);
                 }
             }
+            "--register-schema" => {
+                i += 1;
+                if let Some(spec) = args.get(i) {
+                    let Some((name, rest)) = spec.split_once('=') else {
+                        eprintln!("Error: --register-schema expects <name>=<path>@<col:type,...>");
+                        std::process::exit(1);
+                    };
+                    let Some((path, schema_spec)) = rest.split_once('@') else {
+                        eprintln!("Error: --register-schema expects <name>=<path>@<col:type,...>");
+                        std::process::exit(1);
+                    };
+                    let schema = match vec_sql::storage::parse_schema_spec(schema_spec) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            eprintln!("Error parsing schema for '{name}': {e}");
+                            std::process::exit(1);
+                        }
+                    };
+                    if let Err(e) = engine
+                        .catalog_mut()
+                        .register_csv_with_schema(name, Path::new(path), schema)
+                    {
+                        eprintln!("Error registering '{name}': {e}");
+                        std::process::exit(1);
+                    }
+                } else {
+                    eprintln!("Error: --register-schema requires <name>=<path>@<col:type,...>");
+                    std::process::exit(1);
+                }
+            }
             "--open" => {
                 i += 1;
                 if let Some(dir) = args.get(i) {
@@ -114,6 +144,7 @@ fn main() {
                      Options:\n\
                        -c <sql>                 Execute a single SQL query and exit\n\
                        --register <name>=<path> Register a CSV or Parquet file (repeatable)\n\
+                       --register-schema <n>=<p>@<c:t,...> Register CSV with explicit schema (skips inference)\n\
                        --open <dir>             Register all CSV/Parquet files in directory\n\
                        --format <table|csv>     Output format (default: table)\n\
                        --engine <vectorized|row> Execution engine (vectorized or row)\n\
