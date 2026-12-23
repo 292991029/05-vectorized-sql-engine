@@ -12,17 +12,47 @@ from pathlib import Path
 from runtime import ROOT, WORK, run_sql, write_csv
 
 MODES = [("row", "none"), ("row", "all"), ("vectorized", "none"), ("vectorized", "all")]
-KINDS = ["范围过滤", "分组聚合", "左连接", "去重排序", "条件表达式", "子查询", "内连接", "空集聚合"]
-SCHEMAS = {"sales": "id BIGINT, k BIGINT, qty BIGINT, label VARCHAR",
-           "dim": "did BIGINT, dk BIGINT, weight BIGINT"}
+KINDS = [
+    "范围过滤",
+    "分组聚合",
+    "左连接",
+    "去重排序",
+    "条件表达式",
+    "子查询",
+    "内连接",
+    "空集聚合",
+    "右连接",
+    "CTE多步",
+    "标量函数",
+    "去重计数",
+    "窗口函数",
+    "重名与日期边界",
+]
+SCHEMAS = {
+    "sales": "id BIGINT, k BIGINT, qty BIGINT, label VARCHAR, tag VARCHAR, dt VARCHAR",
+    "dim": "did BIGINT, dk BIGINT, weight BIGINT, tag VARCHAR",
+}
 
 
 def tables(seed):
     rng = random.Random(seed)
-    # NULLs, duplicate groups, duplicate dimension keys and orphaned foreign keys.
-    facts = [(i, rng.randrange(11), None if i % 7 == 0 else rng.randrange(-80, 151),
-              rng.choice(["blue", "red", "绿", "o'neil", 'a,"b"'])) for i in range(1, 98)]
-    dims = [(i, i % 8, rng.randint(1, 6)) for i in range(1, 13)]
+    boundary_dates = ["1996-02-29", "1997-02-28", "1998-12-31", "2000-02-29", "1995-03-15"]
+    # NULLs, duplicate groups, duplicate dimension keys, orphaned FKs, duplicate col names, leap dates.
+    facts = [
+        (
+            i,
+            rng.randrange(11),
+            None if i % 7 == 0 else rng.randrange(-80, 151),
+            rng.choice(["blue", "red", "绿", "o'neil", 'a,"b"']),
+            rng.choice(["S1", "S2", "s3"]),
+            rng.choice(boundary_dates),
+        )
+        for i in range(1, 98)
+    ]
+    dims = [
+        (i, i % 8, rng.randint(1, 6), rng.choice(["D1", "D2"]))
+        for i in range(1, 13)
+    ]
     return {"sales": (SCHEMAS["sales"], facts), "dim": (SCHEMAS["dim"], dims)}
 
 
@@ -100,6 +130,12 @@ def query(seed, index):
         f"SELECT x.id, x.ext FROM (SELECT id, qty * {k} AS ext FROM sales) x WHERE x.ext > {lo} ORDER BY x.ext {direction}, x.id LIMIT {n}",
         f"SELECT s.k AS category, SUM(s.qty * d.weight) AS units, COUNT(s.qty) AS cnt FROM sales s JOIN dim d ON s.k = d.dk WHERE s.qty >= {lo} GROUP BY s.k ORDER BY category",
         f"SELECT COUNT(*) AS cnt, COUNT(qty) AS valid, SUM(qty) AS total, MAX(qty) AS high FROM sales WHERE id < {-n}",
+        f"SELECT s.id AS left_id, d.did AS right_id, d.weight AS w FROM sales s RIGHT JOIN dim d ON s.k = d.dk AND s.id > {n} ORDER BY d.did, s.id LIMIT {n}",
+        f"WITH base AS (SELECT id, k, qty FROM sales WHERE qty IS NOT NULL), grp AS (SELECT k, SUM(qty) AS sq FROM base GROUP BY k) SELECT g.k, g.sq, d.did FROM grp g LEFT JOIN dim d ON g.k = d.dk ORDER BY g.k, d.did LIMIT {n}",
+        f"SELECT id, COALESCE(qty, -1) AS q, SUBSTRING(COALESCE(label, 'x'), 1, 2) AS p, LOWER(tag) AS lo, UPPER(tag) AS hi FROM sales WHERE id > {n} ORDER BY id LIMIT {n}",
+        f"SELECT k, COUNT(DISTINCT qty) AS dq, COUNT(DISTINCT label) AS dl, COUNT(*) AS cnt FROM sales WHERE id > {skip} GROUP BY k ORDER BY k",
+        f"SELECT id, k, qty, ROW_NUMBER() OVER (PARTITION BY k ORDER BY qty DESC, id ASC) AS rn, RANK() OVER (PARTITION BY k ORDER BY qty DESC) AS rk, DENSE_RANK() OVER (PARTITION BY k ORDER BY qty DESC) AS drk, SUM(qty) OVER (PARTITION BY k) AS psum FROM sales WHERE qty IS NOT NULL ORDER BY k, rn LIMIT {n}",
+        f"SELECT s.id, s.tag AS stag, d.tag AS dtag, CAST(s.dt AS VARCHAR) AS dt FROM sales s JOIN dim d ON s.k = d.dk WHERE CAST(s.dt AS VARCHAR) = '1996-02-29' OR CAST(s.dt AS VARCHAR) = '2000-02-29' ORDER BY s.id, d.did LIMIT {n}",
     ]
     slot = index % len(KINDS)
     return KINDS[slot], sql[slot]

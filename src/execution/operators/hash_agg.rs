@@ -7,15 +7,70 @@ use crate::execution::operators::PhysicalOperator;
 use crate::sql::binder::{AggCall, AggFunc, BoundExpr};
 use crate::storage::Schema;
 use crate::types::{
-    ColumnVector, DataChunk, FlatData, LogicalType, ScalarValue, VECTOR_SIZE, pow10_i128,
-    rescale_decimal128,
+    ColumnVector, DataChunk, FlatData, IntervalValue, LogicalType, ScalarValue, VECTOR_SIZE,
+    pow10_i128, rescale_decimal128,
 };
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::time::Instant;
+
+/// Canonical SQL equality/hashing key for `COUNT(DISTINCT expr)` (non-NULL values only).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum DistinctKey {
+    Bool(bool),
+    Int(i128),
+    Float(u64),
+    Decimal { value: i128, scale: u8 },
+    Date32(i32),
+    Interval(IntervalValue),
+    Utf8(String),
+}
+
+impl DistinctKey {
+    pub fn from_scalar(val: &ScalarValue) -> Option<Self> {
+        match val {
+            ScalarValue::Null => None,
+            ScalarValue::Boolean(b) => Some(Self::Bool(*b)),
+            ScalarValue::Int32(v) => Some(Self::Int(i128::from(*v))),
+            ScalarValue::Int64(v) => Some(Self::Int(i128::from(*v))),
+            ScalarValue::Float64(v) => {
+                let canon = if *v == 0.0 {
+                    0.0_f64.to_bits()
+                } else if v.is_nan() {
+                    f64::NAN.to_bits()
+                } else {
+                    v.to_bits()
+                };
+                Some(Self::Float(canon))
+            }
+            ScalarValue::Decimal64 { value, scale, .. } => {
+                Some(Self::canonical_decimal(i128::from(*value), *scale))
+            }
+            ScalarValue::Decimal128 { value, scale, .. } => {
+                Some(Self::canonical_decimal(*value, *scale))
+            }
+            ScalarValue::Date32(d) => Some(Self::Date32(*d)),
+            ScalarValue::Interval(iv) => Some(Self::Interval(*iv)),
+            ScalarValue::Utf8(s) => Some(Self::Utf8(s.clone())),
+        }
+    }
+
+    fn canonical_decimal(mut value: i128, mut scale: u8) -> Self {
+        if value == 0 {
+            return Self::Decimal { value: 0, scale: 0 };
+        }
+        while scale > 0 && value % 10 == 0 {
+            value /= 10;
+            scale -= 1;
+        }
+        Self::Decimal { value, scale }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum AggState {
     Count(i64),
+    CountDistinct(HashSet<DistinctKey>),
     SumI64 { sum: i128, has_val: bool },
     SumF64 { sum: f64, has_val: bool },
     SumDec128 { sum: i128, has_val: bool, scale: u8 },
@@ -34,6 +89,7 @@ impl AggState {
             .unwrap_or(LogicalType::Null);
         match call.func {
             AggFunc::CountStar | AggFunc::Count => AggState::Count(0),
+            AggFunc::CountDistinct => AggState::CountDistinct(HashSet::new()),
             AggFunc::Sum => match arg_ty {
                 LogicalType::Decimal64 { scale, .. } | LogicalType::Decimal128 { scale, .. } => {
                     AggState::SumDec128 {
@@ -71,6 +127,11 @@ impl AggState {
             AggState::Count(c) => {
                 if !val.is_null() {
                     *c += 1;
+                }
+            }
+            AggState::CountDistinct(set) => {
+                if let Some(key) = DistinctKey::from_scalar(val) {
+                    set.insert(key);
                 }
             }
             AggState::SumI64 { sum, has_val } => match val {
@@ -245,6 +306,22 @@ impl AggState {
                     }
                     return Ok(());
                 }
+                (AggState::CountDistinct(set), FlatData::Int64(v)) => {
+                    set.insert(DistinctKey::Int(i128::from(v[phys])));
+                    return Ok(());
+                }
+                (AggState::CountDistinct(set), FlatData::Int32(v)) => {
+                    set.insert(DistinctKey::Int(i128::from(v[phys])));
+                    return Ok(());
+                }
+                (AggState::CountDistinct(set), FlatData::Date32(v)) => {
+                    set.insert(DistinctKey::Date32(v[phys]));
+                    return Ok(());
+                }
+                (AggState::CountDistinct(set), FlatData::Utf8(buf)) => {
+                    set.insert(DistinctKey::Utf8(buf.get_string(phys)));
+                    return Ok(());
+                }
                 (AggState::SumI64 { sum, has_val }, FlatData::Int64(v)) => {
                     *sum += i128::from(v[phys]);
                     *has_val = true;
@@ -329,6 +406,11 @@ impl AggState {
     pub fn merge(&mut self, other: &AggState) -> Result<()> {
         match (self, other) {
             (AggState::Count(a), AggState::Count(b)) => *a += *b,
+            (AggState::CountDistinct(a), AggState::CountDistinct(b)) => {
+                for k in b {
+                    a.insert(k.clone());
+                }
+            }
             (
                 AggState::SumI64 {
                     sum: sa,
@@ -442,6 +524,7 @@ impl AggState {
     pub fn finalize(&self, return_type: &LogicalType) -> Result<ScalarValue> {
         match self {
             AggState::Count(c) => Ok(ScalarValue::Int64(*c)),
+            AggState::CountDistinct(set) => Ok(ScalarValue::Int64(set.len() as i64)),
             AggState::SumI64 { sum, has_val } => {
                 if !*has_val {
                     Ok(ScalarValue::Null)

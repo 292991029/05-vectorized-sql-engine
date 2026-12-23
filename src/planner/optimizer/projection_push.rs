@@ -1,5 +1,5 @@
 use crate::planner::logical_plan::LogicalPlan;
-use crate::sql::binder::{AggCall, BoundExpr, SortKey};
+use crate::sql::binder::{AggCall, BoundExpr, SortKey, WindowCall};
 use crate::storage::Schema;
 use std::collections::{BTreeSet, HashMap};
 
@@ -289,6 +289,68 @@ fn prune(plan: LogicalPlan, required: &BTreeSet<usize>) -> (LogicalPlan, HashMap
                 child_map,
             )
         }
+        LogicalPlan::Window {
+            exprs,
+            schema,
+            input,
+        } => {
+            let old_input_len = input.schema().len();
+            let mut child_req = BTreeSet::new();
+            for &idx in required {
+                if idx < old_input_len {
+                    child_req.insert(idx);
+                }
+            }
+            for w in &exprs {
+                if let Some(arg) = &w.arg {
+                    collect_expr_cols(arg, &mut child_req);
+                }
+                for p in &w.partition_by {
+                    collect_expr_cols(p, &mut child_req);
+                }
+                for k in &w.order_by {
+                    collect_expr_cols(&k.expr, &mut child_req);
+                }
+            }
+            let (new_input, child_map) = prune(*input, &child_req);
+            let new_input_len = new_input.schema().len();
+            let new_exprs: Vec<WindowCall> = exprs
+                .into_iter()
+                .map(|w| WindowCall {
+                    func: w.func,
+                    arg: w.arg.map(|e| remap_expr(e, &child_map)),
+                    partition_by: w
+                        .partition_by
+                        .into_iter()
+                        .map(|e| remap_expr(e, &child_map))
+                        .collect(),
+                    order_by: w
+                        .order_by
+                        .into_iter()
+                        .map(|k| SortKey {
+                            expr: remap_expr(k.expr, &child_map),
+                            asc: k.asc,
+                            nulls_first: k.nulls_first,
+                        })
+                        .collect(),
+                    return_type: w.return_type,
+                })
+                .collect();
+            let mut cols = new_input.schema().columns.clone();
+            cols.extend(schema.columns[old_input_len..].iter().cloned());
+            let mut out_map = child_map;
+            for wi in 0..new_exprs.len() {
+                out_map.insert(old_input_len + wi, new_input_len + wi);
+            }
+            (
+                LogicalPlan::Window {
+                    exprs: new_exprs,
+                    schema: Schema::new(cols),
+                    input: Box::new(new_input),
+                },
+                out_map,
+            )
+        }
     }
 }
 
@@ -326,6 +388,11 @@ pub fn collect_expr_cols(expr: &BoundExpr, out: &mut BTreeSet<usize>) {
             }
             if let Some(e) = else_expr {
                 collect_expr_cols(e, out);
+            }
+        }
+        BoundExpr::ScalarFunc { args, .. } => {
+            for a in args {
+                collect_expr_cols(a, out);
             }
         }
     }
@@ -399,6 +466,15 @@ pub fn remap_expr(expr: BoundExpr, map: &HashMap<usize, usize>) -> BoundExpr {
                 .map(|(w, t)| (remap_expr(w, map), remap_expr(t, map)))
                 .collect(),
             else_expr: else_expr.map(|e| Box::new(remap_expr(*e, map))),
+            data_type,
+        },
+        BoundExpr::ScalarFunc {
+            func,
+            args,
+            data_type,
+        } => BoundExpr::ScalarFunc {
+            func,
+            args: args.into_iter().map(|a| remap_expr(a, map)).collect(),
             data_type,
         },
     }

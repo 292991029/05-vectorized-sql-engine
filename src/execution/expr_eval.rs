@@ -1,10 +1,10 @@
 use crate::error::{EngineError, Result};
 use crate::sql::ast::{BinaryOp, UnaryOp};
-use crate::sql::binder::BoundExpr;
+use crate::sql::binder::{BoundExpr, ScalarFunc};
 use crate::types::{
     ColumnVector, DataChunk, FlatData, LogicalType, ScalarValue, SelectionVector, StringBuffer,
-    ValidityMask, date32_add_interval, date32_sub_interval, pow10_i128, rescale_decimal,
-    rescale_decimal128,
+    ValidityMask, civil_from_days, date32_add_interval, date32_sub_interval, pow10_i128,
+    rescale_decimal, rescale_decimal128,
 };
 use std::cmp::Ordering;
 
@@ -216,7 +216,238 @@ fn eval_selected(
             }
             scalars_to_vector(scalars, data_type)
         }
+        BoundExpr::ScalarFunc {
+            func,
+            args,
+            data_type,
+        } => {
+            let arg_vecs: Vec<ColumnVector> = args
+                .iter()
+                .map(eval)
+                .collect::<Result<Vec<_>>>()?;
+            if arg_vecs
+                .iter()
+                .all(|v| matches!(v, ColumnVector::Constant { .. }))
+            {
+                let cargs: Vec<ScalarValue> = arg_vecs.iter().map(|v| v.value_at(0)).collect();
+                return Ok(ColumnVector::constant(eval_scalar_func_scalar(
+                    *func, &cargs, data_type,
+                )?));
+            }
+            let mut row_args: Vec<ScalarValue> = Vec::with_capacity(arg_vecs.len());
+            let mut out = Vec::with_capacity(len);
+            for row in 0..len {
+                row_args.clear();
+                for av in &arg_vecs {
+                    row_args.push(av.value_at(row));
+                }
+                out.push(eval_scalar_func_scalar(*func, &row_args, data_type)?);
+            }
+            scalars_to_vector(out, data_type)
+        }
     }
+}
+
+/// Evaluates a scalar SQL function on row-level `ScalarValue` arguments.
+pub fn eval_scalar_func_scalar(
+    func: ScalarFunc,
+    args: &[ScalarValue],
+    out_type: &LogicalType,
+) -> Result<ScalarValue> {
+    match func {
+        ScalarFunc::Coalesce => {
+            for a in args {
+                if !a.is_null() {
+                    return a.cast_to(out_type);
+                }
+            }
+            Ok(ScalarValue::Null)
+        }
+        ScalarFunc::Round => {
+            let Some(first) = args.first() else {
+                return Ok(ScalarValue::Null);
+            };
+            if first.is_null() {
+                return Ok(ScalarValue::Null);
+            }
+            let digits: i64 = match args.get(1) {
+                None => 0,
+                Some(ScalarValue::Null) => return Ok(ScalarValue::Null),
+                Some(ScalarValue::Int32(d)) => i64::from(*d),
+                Some(ScalarValue::Int64(d)) => *d,
+                Some(other) => {
+                    return Err(EngineError::TypeError(format!(
+                        "ROUND precision must be integer, got {}",
+                        other.logical_type()
+                    )));
+                }
+            };
+            match first {
+                ScalarValue::Decimal64 {
+                    value,
+                    precision,
+                    scale,
+                } => {
+                    let r = round_decimal_i128(i128::from(*value), *scale, digits)?;
+                    let v64 = i64::try_from(r).map_err(|_| {
+                        EngineError::ExecutionError("ROUND decimal64 overflow".to_string())
+                    })?;
+                    Ok(ScalarValue::Decimal64 {
+                        value: v64,
+                        precision: *precision,
+                        scale: *scale,
+                    })
+                }
+                ScalarValue::Decimal128 {
+                    value,
+                    precision,
+                    scale,
+                } => {
+                    let r = round_decimal_i128(*value, *scale, digits)?;
+                    Ok(ScalarValue::Decimal128 {
+                        value: r,
+                        precision: *precision,
+                        scale: *scale,
+                    })
+                }
+                other_val => {
+                    let v = match other_val {
+                        ScalarValue::Float64(x) => *x,
+                        ScalarValue::Int32(x) => f64::from(*x),
+                        ScalarValue::Int64(x) => *x as f64,
+                        other => {
+                            return Err(EngineError::TypeError(format!(
+                                "ROUND unsupported for {}",
+                                other.logical_type()
+                            )));
+                        }
+                    };
+                    if !v.is_finite() {
+                        return Ok(ScalarValue::Float64(v));
+                    }
+                    let res = if digits >= 0 {
+                        let factor = 10_f64.powi(digits.min(300) as i32);
+                        (v * factor).round() / factor
+                    } else {
+                        let factor = 10_f64.powi((-digits).min(300) as i32);
+                        (v / factor).round() * factor
+                    };
+                    let res = if res == 0.0 { 0.0 } else { res };
+                    Ok(ScalarValue::Float64(res))
+                }
+            }
+        }
+        ScalarFunc::Substring => {
+            if args.iter().any(ScalarValue::is_null) {
+                return Ok(ScalarValue::Null);
+            }
+            let s = match &args[0] {
+                ScalarValue::Utf8(s) => s,
+                other => {
+                    return Err(EngineError::TypeError(format!(
+                        "SUBSTRING expects VARCHAR, got {}",
+                        other.logical_type()
+                    )));
+                }
+            };
+            let start: i64 = match &args[1] {
+                ScalarValue::Int32(v) => i64::from(*v),
+                ScalarValue::Int64(v) => *v,
+                other => {
+                    return Err(EngineError::TypeError(format!(
+                        "SUBSTRING start must be integer, got {}",
+                        other.logical_type()
+                    )));
+                }
+            };
+            let len: Option<i64> = match args.get(2) {
+                None => None,
+                Some(ScalarValue::Int32(v)) => Some(i64::from(*v)),
+                Some(ScalarValue::Int64(v)) => Some(*v),
+                Some(other) => {
+                    return Err(EngineError::TypeError(format!(
+                        "SUBSTRING length must be integer, got {}",
+                        other.logical_type()
+                    )));
+                }
+            };
+            if let Some(l) = len
+                && l <= 0
+            {
+                return Ok(ScalarValue::Utf8(String::new()));
+            }
+            let end = len.map(|l| start.saturating_add(l));
+            let mut out = String::new();
+            for (i, ch) in s.chars().enumerate() {
+                let pos = (i as i64) + 1; // 1-based SQL index
+                if pos < start {
+                    continue;
+                }
+                if let Some(e) = end
+                    && pos >= e
+                {
+                    break;
+                }
+                out.push(ch);
+            }
+            Ok(ScalarValue::Utf8(out))
+        }
+        ScalarFunc::Lower => match args.first() {
+            Some(ScalarValue::Utf8(s)) => Ok(ScalarValue::Utf8(s.to_lowercase())),
+            Some(ScalarValue::Null) | None => Ok(ScalarValue::Null),
+            Some(other) => Err(EngineError::TypeError(format!(
+                "LOWER expects VARCHAR, got {}",
+                other.logical_type()
+            ))),
+        },
+        ScalarFunc::Upper => match args.first() {
+            Some(ScalarValue::Utf8(s)) => Ok(ScalarValue::Utf8(s.to_uppercase())),
+            Some(ScalarValue::Null) | None => Ok(ScalarValue::Null),
+            Some(other) => Err(EngineError::TypeError(format!(
+                "UPPER expects VARCHAR, got {}",
+                other.logical_type()
+            ))),
+        },
+        ScalarFunc::ExtractYear | ScalarFunc::ExtractMonth | ScalarFunc::ExtractDay => {
+            match args.first() {
+                Some(ScalarValue::Date32(days)) => {
+                    let (y, m, d) = civil_from_days(*days);
+                    let val = match func {
+                        ScalarFunc::ExtractYear => i64::from(y),
+                        ScalarFunc::ExtractMonth => i64::from(m),
+                        ScalarFunc::ExtractDay => i64::from(d),
+                        _ => unreachable!(),
+                    };
+                    Ok(ScalarValue::Int64(val))
+                }
+                Some(ScalarValue::Null) | None => Ok(ScalarValue::Null),
+                Some(other) => Err(EngineError::TypeError(format!(
+                    "EXTRACT expects DATE, got {}",
+                    other.logical_type()
+                ))),
+            }
+        }
+    }
+}
+
+fn round_decimal_i128(value: i128, scale: u8, digits: i64) -> Result<i128> {
+    let shift = i64::from(scale) - digits;
+    if shift <= 0 {
+        return Ok(value);
+    }
+    if shift >= 39 {
+        return Ok(0);
+    }
+    let factor = pow10_i128(shift as u8)?;
+    let f = factor as u128;
+    let abs = value.unsigned_abs();
+    let rounded_q = (abs + f / 2) / f;
+    let mag = rounded_q
+        .checked_mul(f)
+        .ok_or_else(|| EngineError::ExecutionError("ROUND decimal overflow".to_string()))?;
+    let signed = i128::try_from(mag)
+        .map_err(|_| EngineError::ExecutionError("ROUND decimal overflow".to_string()))?;
+    Ok(if value < 0 { -signed } else { signed })
 }
 
 /// Evaluates a pure scalar expression (used by constant folding during planning).
@@ -242,6 +473,20 @@ pub fn eval_constant_scalar(expr: &BoundExpr) -> Result<Option<ScalarValue>> {
                 return Ok(None);
             };
             Ok(Some(v.cast_to(target_type)?))
+        }
+        BoundExpr::ScalarFunc {
+            func,
+            args,
+            data_type,
+        } => {
+            let mut vals = Vec::with_capacity(args.len());
+            for a in args {
+                let Some(v) = eval_constant_scalar(a)? else {
+                    return Ok(None);
+                };
+                vals.push(v);
+            }
+            Ok(Some(eval_scalar_func_scalar(*func, &vals, data_type)?))
         }
         _ => Ok(None),
     }

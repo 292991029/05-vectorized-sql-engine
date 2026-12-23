@@ -1,7 +1,7 @@
 use crate::execution::eval_constant_scalar;
 use crate::planner::logical_plan::LogicalPlan;
 use crate::sql::ast::{BinaryOp, UnaryOp};
-use crate::sql::binder::{AggCall, BoundExpr, SortKey};
+use crate::sql::binder::{AggCall, BoundExpr, SortKey, WindowCall};
 use crate::types::ScalarValue;
 
 /// Recursively folds pure literal subtrees and applies boolean simplification identities.
@@ -98,6 +98,15 @@ pub fn fold_constants(expr: BoundExpr) -> BoundExpr {
                 .map(|(w, t)| (fold_constants(w), fold_constants(t)))
                 .collect(),
             else_expr: else_expr.map(|e| Box::new(fold_constants(*e))),
+            data_type,
+        },
+        BoundExpr::ScalarFunc {
+            func,
+            args,
+            data_type,
+        } => BoundExpr::ScalarFunc {
+            func,
+            args: args.into_iter().map(fold_constants).collect(),
             data_type,
         },
         other => other,
@@ -221,6 +230,32 @@ pub fn fold_plan_constants(plan: LogicalPlan) -> LogicalPlan {
                 .collect(),
             limit,
             offset,
+            input: Box::new(fold_plan_constants(*input)),
+        },
+        LogicalPlan::Window {
+            exprs,
+            schema,
+            input,
+        } => LogicalPlan::Window {
+            exprs: exprs
+                .into_iter()
+                .map(|w| WindowCall {
+                    func: w.func,
+                    arg: w.arg.map(fold_constants),
+                    partition_by: w.partition_by.into_iter().map(fold_constants).collect(),
+                    order_by: w
+                        .order_by
+                        .into_iter()
+                        .map(|k| SortKey {
+                            expr: fold_constants(k.expr),
+                            asc: k.asc,
+                            nulls_first: k.nulls_first,
+                        })
+                        .collect(),
+                    return_type: w.return_type,
+                })
+                .collect(),
+            schema,
             input: Box::new(fold_plan_constants(*input)),
         },
     }

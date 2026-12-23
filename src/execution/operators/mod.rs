@@ -6,6 +6,7 @@ pub mod project;
 pub mod scan;
 pub mod sort;
 pub mod topn;
+pub mod window;
 
 use crate::error::Result;
 use crate::execution::metrics::OperatorMetrics;

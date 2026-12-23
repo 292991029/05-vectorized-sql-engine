@@ -8,6 +8,7 @@ use crate::execution::operators::project::VectorizedProject;
 use crate::execution::operators::scan::ScanOperator;
 use crate::execution::operators::sort::SortOperator;
 use crate::execution::operators::topn::TopNOperator;
+use crate::execution::operators::window::VectorizedWindow;
 use crate::planner::logical_plan::LogicalPlan;
 
 pub struct PhysicalPlanner;
@@ -102,6 +103,18 @@ impl PhysicalPlanner {
                     order_by.clone(),
                     *limit,
                     *offset,
+                    child,
+                )))
+            }
+            LogicalPlan::Window {
+                exprs,
+                schema,
+                input,
+            } => {
+                let child = Self::plan(input)?;
+                Ok(Box::new(VectorizedWindow::new(
+                    exprs.clone(),
+                    schema.clone(),
                     child,
                 )))
             }

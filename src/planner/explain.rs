@@ -88,6 +88,10 @@ pub fn format_bound_expr(expr: &BoundExpr) -> String {
             s.push_str(" END");
             s
         }
+        BoundExpr::ScalarFunc { func, args, .. } => {
+            let items: Vec<String> = args.iter().map(format_bound_expr).collect();
+            format!("{}({})", func.display_name(), items.join(", "))
+        }
     }
 }
 
@@ -212,6 +216,11 @@ fn write_logical_node(
                 "{prefix}{branch}TopN [limit={limit}, offset={offset}, keys={}]",
                 order_by.len()
             );
+            write_logical_node(input, out, &next_prefix, false, true);
+        }
+        LogicalPlan::Window { exprs, input, .. } => {
+            let names: Vec<String> = exprs.iter().map(|w| w.display_name()).collect();
+            let _ = writeln!(out, "{prefix}{branch}Window [{}]", names.join(", "));
             write_logical_node(input, out, &next_prefix, false, true);
         }
     }

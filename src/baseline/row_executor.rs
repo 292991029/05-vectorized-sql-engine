@@ -1,13 +1,17 @@
 use crate::error::{EngineError, Result};
-use crate::execution::expr_eval::{eval_binary_scalar, eval_unary_scalar, scalars_to_vector, sql_like_match};
+use crate::execution::expr_eval::{
+    eval_binary_scalar, eval_scalar_func_scalar, eval_unary_scalar, scalars_to_vector,
+    sql_like_match,
+};
 use crate::execution::hash::hash_scalar;
 use crate::execution::operators::hash_agg::{AggState, keys_equal_for_group};
 use crate::execution::operators::sort::compare_sort_keys;
+use crate::execution::operators::window::compute_window_columns;
 use crate::planner::logical_plan::LogicalPlan;
 use crate::planner::explain::format_bound_expr;
 use crate::profile::Profile;
 use crate::sql::ast::JoinType;
-use crate::sql::binder::{AggCall, AggFunc, BoundExpr, SortKey};
+use crate::sql::binder::{AggCall, AggFunc, BoundExpr, SortKey, WindowCall};
 use crate::sql::catalog::TableSource;
 use crate::storage::{CsvBatchReader, ParquetBatchReader, Schema};
 use crate::types::{DataChunk, ScalarValue, VECTOR_SIZE};
@@ -137,6 +141,8 @@ fn build_node(
                 ("RowLimit", format!("limit={limit:?}, offset={offset}")),
             LogicalPlan::TopN { limit, offset, .. } =>
                 ("RowSort + RowLimit", format!("limit={limit}, offset={offset}")),
+            LogicalPlan::Window { exprs, .. } =>
+                ("RowWindow", format!("exprs={}", exprs.len())),
         };
         let counters = Arc::new(Counters::default());
         nodes.push(RowNode { depth, name, detail, counters: counters.clone() });
@@ -242,6 +248,18 @@ fn build_node(
             emitted: 0,
             child: child(input)?,
         }),
+        LogicalPlan::Window {
+            exprs,
+            schema,
+            input,
+        } => Box::new(RowWindow {
+            exprs: exprs.clone(),
+            schema: schema.clone(),
+            child: child(input)?,
+            results: Vec::new(),
+            idx: 0,
+            done: false,
+        }),
     };
     match counters {
         Some(counters) => Ok(Box::new(TimedRow { inner, counters })),
@@ -327,6 +345,17 @@ pub fn eval_row_expr(expr: &BoundExpr, row: &[ScalarValue]) -> Result<ScalarValu
                 Some(e) => eval_row_expr(e, row)?.cast_to(data_type),
                 None => Ok(ScalarValue::Null),
             }
+        }
+        BoundExpr::ScalarFunc {
+            func,
+            args,
+            data_type,
+        } => {
+            let mut vals = Vec::with_capacity(args.len());
+            for a in args {
+                vals.push(eval_row_expr(a, row)?);
+            }
+            eval_scalar_func_scalar(*func, &vals, data_type)
         }
     }
 }
@@ -715,6 +744,51 @@ impl RowOperator for RowSort {
             let ob = &self.order_by;
             items.sort_unstable_by(|a, b| compare_sort_keys(&a.0, &b.0, ob));
             self.results = items.into_iter().map(|(_, r)| r).collect();
+            self.done = true;
+        }
+        if self.idx >= self.results.len() {
+            return Ok(None);
+        }
+        let r = self.results[self.idx].clone();
+        self.idx += 1;
+        Ok(Some(r))
+    }
+}
+
+struct RowWindow {
+    exprs: Vec<WindowCall>,
+    schema: Schema,
+    child: Box<dyn RowOperator>,
+    results: Vec<Vec<ScalarValue>>,
+    idx: usize,
+    done: bool,
+}
+
+impl RowOperator for RowWindow {
+    fn schema(&self) -> &Schema {
+        &self.schema
+    }
+
+    fn open(&mut self) -> Result<()> {
+        self.results.clear();
+        self.idx = 0;
+        self.done = false;
+        self.child.open()
+    }
+
+    fn next_row(&mut self) -> Result<Option<Vec<ScalarValue>>> {
+        if !self.done {
+            let mut rows = Vec::new();
+            while let Some(r) = self.child.next_row()? {
+                rows.push(r);
+            }
+            let win_cols = compute_window_columns(&rows, &self.exprs, eval_row_expr)?;
+            for (ri, mut row) in rows.into_iter().enumerate() {
+                for wcol in &win_cols {
+                    row.push(wcol[ri].clone());
+                }
+                self.results.push(row);
+            }
             self.done = true;
         }
         if self.idx >= self.results.len() {

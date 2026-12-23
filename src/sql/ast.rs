@@ -17,7 +17,14 @@ pub enum ExplainMode {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct Cte {
+    pub name: String,
+    pub query: SelectStmt,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct SelectStmt {
+    pub ctes: Vec<Cte>,
     pub distinct: bool,
     pub projection: Vec<SelectItem>,
     pub from: Vec<TableFactor>,
@@ -102,6 +109,12 @@ pub enum IntervalUnit {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct WindowSpec {
+    pub partition_by: Vec<Expr>,
+    pub order_by: Vec<OrderByItem>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
     Ident(String),
     QualifiedIdent { table: String, column: String },
@@ -141,5 +154,11 @@ pub enum Expr {
         args: Vec<Expr>,
         wildcard: bool,
         distinct: bool,
+    },
+    WindowCall {
+        name: String,
+        args: Vec<Expr>,
+        wildcard: bool,
+        over: WindowSpec,
     },
 }

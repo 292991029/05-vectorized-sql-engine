@@ -93,6 +93,15 @@ pub fn fuse_topn(plan: LogicalPlan) -> LogicalPlan {
             offset,
             input: Box::new(fuse_topn(*input)),
         },
+        LogicalPlan::Window {
+            exprs,
+            schema,
+            input,
+        } => LogicalPlan::Window {
+            exprs,
+            schema,
+            input: Box::new(fuse_topn(*input)),
+        },
         scan @ LogicalPlan::Scan { .. } => scan,
     }
 }

@@ -1,5 +1,5 @@
 use crate::sql::ast::JoinType;
-use crate::sql::binder::{AggCall, BoundExpr, SortKey};
+use crate::sql::binder::{AggCall, BoundExpr, SortKey, WindowCall};
 use crate::sql::catalog::TableSource;
 use crate::storage::{Schema, TableFilter};
 
@@ -58,6 +58,11 @@ pub enum LogicalPlan {
         offset: usize,
         input: Box<LogicalPlan>,
     },
+    Window {
+        exprs: Vec<WindowCall>,
+        schema: Schema,
+        input: Box<LogicalPlan>,
+    },
 }
 
 impl LogicalPlan {
@@ -66,7 +71,8 @@ impl LogicalPlan {
             LogicalPlan::Scan { schema, .. }
             | LogicalPlan::Projection { schema, .. }
             | LogicalPlan::Aggregate { schema, .. }
-            | LogicalPlan::Join { schema, .. } => schema,
+            | LogicalPlan::Join { schema, .. }
+            | LogicalPlan::Window { schema, .. } => schema,
             LogicalPlan::Filter { input, .. }
             | LogicalPlan::Sort { input, .. }
             | LogicalPlan::Limit { input, .. }
@@ -80,7 +86,9 @@ impl LogicalPlan {
             LogicalPlan::Filter { input, .. } => {
                 input.estimated_rows().map(|r| (r / 2).max(1))
             }
-            LogicalPlan::Projection { input, .. } | LogicalPlan::Sort { input, .. } => {
+            LogicalPlan::Projection { input, .. }
+            | LogicalPlan::Sort { input, .. }
+            | LogicalPlan::Window { input, .. } => {
                 input.estimated_rows()
             }
             LogicalPlan::Aggregate { input, group_by, .. } => {

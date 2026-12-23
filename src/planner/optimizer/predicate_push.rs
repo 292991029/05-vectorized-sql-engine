@@ -194,6 +194,19 @@ fn push_with_preds(plan: LogicalPlan, mut incoming: Vec<BoundExpr>) -> LogicalPl
             };
             wrap_filter(topn, incoming)
         }
+        LogicalPlan::Window {
+            exprs,
+            schema,
+            input,
+        } => {
+            let new_input = push_with_preds(*input, Vec::new());
+            let win = LogicalPlan::Window {
+                exprs,
+                schema,
+                input: Box::new(new_input),
+            };
+            wrap_filter(win, incoming)
+        }
     }
 }
 
@@ -276,6 +289,15 @@ pub fn substitute_columns(expr: &BoundExpr, mapping: &[(String, BoundExpr)]) -> 
             else_expr: else_expr
                 .as_ref()
                 .map(|e| Box::new(substitute_columns(e, mapping))),
+            data_type: data_type.clone(),
+        },
+        BoundExpr::ScalarFunc {
+            func,
+            args,
+            data_type,
+        } => BoundExpr::ScalarFunc {
+            func: *func,
+            args: args.iter().map(|a| substitute_columns(a, mapping)).collect(),
             data_type: data_type.clone(),
         },
     }
@@ -368,6 +390,15 @@ fn expr_side_usage(expr: &BoundExpr, left_cols: usize) -> (bool, bool) {
                 let (el, er) = expr_side_usage(e, left_cols);
                 l |= el;
                 r |= er;
+            }
+            (l, r)
+        }
+        BoundExpr::ScalarFunc { args, .. } => {
+            let (mut l, mut r) = (false, false);
+            for a in args {
+                let (al, ar) = expr_side_usage(a, left_cols);
+                l |= al;
+                r |= ar;
             }
             (l, r)
         }

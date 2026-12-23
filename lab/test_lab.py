@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from differential import query, verify
+from differential import KINDS, query, verify
 from run import EXAMPLES, options, write_report
 
 
@@ -35,7 +35,7 @@ class LabTests(unittest.TestCase):
             report = verify([31], 8, "sqlite", folder=tmp)
             self.assertEqual(report["checks"], 32)
             self.assertEqual(report["failed"], 0)
-            self.assertEqual(len(report["categories"]), 8)
+            self.assertEqual(len(report["categories"]), len(KINDS))
 
     def test_injected_mismatch_creates_reproducible_case(self):
         with tempfile.TemporaryDirectory() as tmp:

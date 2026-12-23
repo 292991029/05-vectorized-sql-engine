@@ -2,16 +2,19 @@ use crate::error::{EngineError, Result};
 use crate::planner::logical_plan::{BuildSide, LogicalPlan};
 use crate::sql::ast::{
     BinaryOp, Expr, IntervalUnit, JoinType, SelectItem, SelectStmt, TableFactor, UnaryOp,
+    WindowSpec,
 };
 use crate::sql::catalog::Catalog;
 use crate::storage::{ColumnDef, Schema};
 use crate::types::{IntervalValue, LogicalType, ScalarValue, parse_date32, parse_decimal_str};
+use std::collections::HashMap;
 
 /// Supported SQL aggregate functions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AggFunc {
     CountStar,
     Count,
+    CountDistinct,
     Sum,
     Avg,
     Min,
@@ -34,11 +37,105 @@ impl AggFunc {
         match self {
             Self::CountStar => "COUNT(*)",
             Self::Count => "COUNT",
+            Self::CountDistinct => "COUNT DISTINCT",
             Self::Sum => "SUM",
             Self::Avg => "AVG",
             Self::Min => "MIN",
             Self::Max => "MAX",
         }
+    }
+}
+
+/// Supported SQL scalar functions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ScalarFunc {
+    Coalesce,
+    Round,
+    Substring,
+    Lower,
+    Upper,
+    ExtractYear,
+    ExtractMonth,
+    ExtractDay,
+}
+
+impl ScalarFunc {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.to_ascii_uppercase().as_str() {
+            "COALESCE" => Some(Self::Coalesce),
+            "ROUND" => Some(Self::Round),
+            "SUBSTRING" | "SUBSTR" => Some(Self::Substring),
+            "LOWER" => Some(Self::Lower),
+            "UPPER" => Some(Self::Upper),
+            "EXTRACT_YEAR" => Some(Self::ExtractYear),
+            "EXTRACT_MONTH" => Some(Self::ExtractMonth),
+            "EXTRACT_DAY" => Some(Self::ExtractDay),
+            _ => None,
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Coalesce => "COALESCE",
+            Self::Round => "ROUND",
+            Self::Substring => "SUBSTRING",
+            Self::Lower => "LOWER",
+            Self::Upper => "UPPER",
+            Self::ExtractYear => "EXTRACT_YEAR",
+            Self::ExtractMonth => "EXTRACT_MONTH",
+            Self::ExtractDay => "EXTRACT_DAY",
+        }
+    }
+}
+
+/// Supported SQL window functions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WindowFunc {
+    RowNumber,
+    Rank,
+    DenseRank,
+    Sum,
+    CountStar,
+    Count,
+}
+
+impl WindowFunc {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.to_ascii_uppercase().as_str() {
+            "ROW_NUMBER" => Some(Self::RowNumber),
+            "RANK" => Some(Self::Rank),
+            "DENSE_RANK" => Some(Self::DenseRank),
+            "SUM" => Some(Self::Sum),
+            "COUNT" => Some(Self::Count),
+            _ => None,
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::RowNumber => "ROW_NUMBER",
+            Self::Rank => "RANK",
+            Self::DenseRank => "DENSE_RANK",
+            Self::Sum => "SUM",
+            Self::CountStar => "COUNT(*)",
+            Self::Count => "COUNT",
+        }
+    }
+}
+
+/// Bound window function call placed in `LogicalPlan::Window`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowCall {
+    pub func: WindowFunc,
+    pub arg: Option<BoundExpr>,
+    pub partition_by: Vec<BoundExpr>,
+    pub order_by: Vec<SortKey>,
+    pub return_type: LogicalType,
+}
+
+impl WindowCall {
+    pub fn display_name(&self) -> String {
+        format!("{}() OVER", self.func.display_name())
     }
 }
 
@@ -110,6 +207,11 @@ pub enum BoundExpr {
         else_expr: Option<Box<BoundExpr>>,
         data_type: LogicalType,
     },
+    ScalarFunc {
+        func: ScalarFunc,
+        args: Vec<BoundExpr>,
+        data_type: LogicalType,
+    },
 }
 
 impl BoundExpr {
@@ -118,7 +220,8 @@ impl BoundExpr {
             BoundExpr::ColumnRef { data_type, .. }
             | BoundExpr::UnaryOp { data_type, .. }
             | BoundExpr::BinaryOp { data_type, .. }
-            | BoundExpr::Case { data_type, .. } => data_type.clone(),
+            | BoundExpr::Case { data_type, .. }
+            | BoundExpr::ScalarFunc { data_type, .. } => data_type.clone(),
             BoundExpr::Literal(v) => v.logical_type(),
             BoundExpr::IsNull { .. } | BoundExpr::InList { .. } | BoundExpr::Like { .. } => {
                 LogicalType::Boolean
@@ -201,6 +304,15 @@ impl BoundExpr {
                 else_expr: else_expr
                     .as_ref()
                     .map(|e| Box::new(e.shift_columns(offset))),
+                data_type: data_type.clone(),
+            },
+            BoundExpr::ScalarFunc {
+                func,
+                args,
+                data_type,
+            } => BoundExpr::ScalarFunc {
+                func: *func,
+                args: args.iter().map(|a| a.shift_columns(offset)).collect(),
                 data_type: data_type.clone(),
             },
         }
@@ -312,6 +424,20 @@ impl Scope {
 
 /// Binds a `SelectStmt` into an unoptimized `LogicalPlan`.
 pub fn bind_select(stmt: &SelectStmt, catalog: &Catalog) -> Result<LogicalPlan> {
+    bind_select_with_ctes(stmt, catalog, &HashMap::new())
+}
+
+fn bind_select_with_ctes(
+    stmt: &SelectStmt,
+    catalog: &Catalog,
+    parent_ctes: &HashMap<String, LogicalPlan>,
+) -> Result<LogicalPlan> {
+    let mut ctes = parent_ctes.clone();
+    for cte in &stmt.ctes {
+        let cte_plan = bind_select_with_ctes(&cte.query, catalog, &ctes)?;
+        ctes.insert(cte.name.to_ascii_lowercase(), cte_plan);
+    }
+
     if stmt.from.is_empty() {
         return Err(EngineError::BindError(
             "SELECT without FROM clause is not supported".to_string(),
@@ -319,10 +445,10 @@ pub fn bind_select(stmt: &SelectStmt, catalog: &Catalog) -> Result<LogicalPlan> 
     }
 
     // 1. Bind FROM clause (supports comma joins as left-deep CrossJoin).
-    let (mut plan, scope) = bind_table_factor(&stmt.from[0], catalog)?;
+    let (mut plan, scope) = bind_table_factor(&stmt.from[0], catalog, &ctes)?;
     let mut current_scope = scope;
     for factor in &stmt.from[1..] {
-        let (r_plan, r_scope) = bind_table_factor(factor, catalog)?;
+        let (r_plan, r_scope) = bind_table_factor(factor, catalog, &ctes)?;
         let merged_scope = current_scope.merge(&r_scope);
         let merged_schema = merged_scope.to_schema();
         plan = LogicalPlan::Join {
@@ -381,13 +507,24 @@ pub fn bind_select(stmt: &SelectStmt, catalog: &Catalog) -> Result<LogicalPlan> 
     }
 }
 
-fn bind_table_factor(factor: &TableFactor, catalog: &Catalog) -> Result<(LogicalPlan, Scope)> {
+fn bind_table_factor(
+    factor: &TableFactor,
+    catalog: &Catalog,
+    ctes: &HashMap<String, LogicalPlan>,
+) -> Result<(LogicalPlan, Scope)> {
     match factor {
         TableFactor::Table {
             name,
             alias,
             is_file_path,
         } => {
+            if !*is_file_path
+                && let Some(cte_plan) = ctes.get(&name.to_ascii_lowercase())
+            {
+                let qualifier = alias.as_deref().unwrap_or(name);
+                let scope = Scope::from_schema(name, qualifier, cte_plan.schema());
+                return Ok((cte_plan.clone(), scope));
+            }
             let source = catalog.resolve_table_or_file(name, *is_file_path)?;
             let schema = source.schema().clone();
             let qualifier = alias.as_deref().unwrap_or(name);
@@ -402,7 +539,7 @@ fn bind_table_factor(factor: &TableFactor, catalog: &Catalog) -> Result<(Logical
             Ok((plan, scope))
         }
         TableFactor::Subquery { query, alias } => {
-            let sub_plan = bind_select(query, catalog)?;
+            let sub_plan = bind_select_with_ctes(query, catalog, ctes)?;
             let schema = sub_plan.schema().clone();
             let scope = Scope::from_schema(alias, alias, &schema);
             Ok((sub_plan, scope))
@@ -413,8 +550,8 @@ fn bind_table_factor(factor: &TableFactor, catalog: &Catalog) -> Result<(Logical
             right,
             on,
         } => {
-            let (l_plan, l_scope) = bind_table_factor(left, catalog)?;
-            let (r_plan, r_scope) = bind_table_factor(right, catalog)?;
+            let (l_plan, l_scope) = bind_table_factor(left, catalog, ctes)?;
+            let (r_plan, r_scope) = bind_table_factor(right, catalog, ctes)?;
 
             if *join_type == JoinType::Right {
                 // Normalize `A RIGHT JOIN B ON cond` -> `B LEFT JOIN A ON cond`.
@@ -559,6 +696,7 @@ fn bind_plain_pipeline(
 ) -> Result<LogicalPlan> {
     let mut projections: Vec<(String, BoundExpr)> = Vec::new();
     let mut out_cols: Vec<ColumnDef> = Vec::new();
+    let mut windows: Vec<WindowCall> = Vec::new();
 
     for item in &stmt.projection {
         match item {
@@ -610,7 +748,9 @@ fn bind_plain_pipeline(
                 }
             }
             SelectItem::Expr { expr, alias } => {
-                let bound = bind_expr_simple(expr, scope)?;
+                let bound = bind_expr_with_windows(expr, &mut windows, scope.columns.len(), |e| {
+                    bind_expr_simple(e, scope)
+                })?;
                 let name = alias
                     .clone()
                     .unwrap_or_else(|| default_expr_name(expr, projections.len()));
@@ -625,13 +765,32 @@ fn bind_plain_pipeline(
     let visible_schema = Schema::new(out_cols.clone());
 
     let order_keys = bind_order_keys(stmt, &mut projections, &mut out_cols, |expr| {
-        bind_expr_simple(expr, scope)
+        bind_expr_with_windows(expr, &mut windows, scope.columns.len(), |e| {
+            bind_expr_simple(e, scope)
+        })
     })?;
+    let mut plan = if !windows.is_empty() {
+        let mut win_cols = input.schema().columns.clone();
+        for (i, w) in windows.iter().enumerate() {
+            win_cols.push(ColumnDef::new(
+                format!("__win_{i}"),
+                w.return_type.clone(),
+                true,
+            ));
+        }
+        LogicalPlan::Window {
+            exprs: windows,
+            schema: Schema::new(win_cols),
+            input: Box::new(input),
+        }
+    } else {
+        input
+    };
     let proj_schema = Schema::new(out_cols);
-    let mut plan = LogicalPlan::Projection {
+    plan = LogicalPlan::Projection {
         exprs: projections,
         schema: proj_schema.clone(),
-        input: Box::new(input),
+        input: Box::new(plan),
     };
 
     if stmt.distinct {
@@ -739,17 +898,31 @@ impl<'a> AggRewriteCtx<'a> {
                 wildcard,
                 distinct,
             } => {
-                if *distinct {
-                    return Err(EngineError::BindError(
-                        "DISTINCT inside aggregate functions is not supported yet".to_string(),
-                    ));
+                if let Some(sfunc) = ScalarFunc::from_name(name) {
+                    if *wildcard || *distinct {
+                        return Err(EngineError::BindError(format!(
+                            "scalar function '{name}' does not support * or DISTINCT"
+                        )));
+                    }
+                    let mut bound_args = Vec::with_capacity(args.len());
+                    for a in args {
+                        bound_args.push(self.rewrite_post_agg(a, num_groups_fixed)?);
+                    }
+                    return bind_scalar_func(sfunc, bound_args);
                 }
                 let Some(mut func) = AggFunc::from_name(name) else {
                     return Err(EngineError::BindError(format!(
                         "unsupported function '{name}(...)'"
                     )));
                 };
-                if func == AggFunc::Count && *wildcard {
+                if *distinct {
+                    if func != AggFunc::Count || *wildcard || args.len() != 1 {
+                        return Err(EngineError::BindError(format!(
+                            "DISTINCT is only supported for COUNT(DISTINCT expr), got '{name}'"
+                        )));
+                    }
+                    func = AggFunc::CountDistinct;
+                } else if func == AggFunc::Count && *wildcard {
                     func = AggFunc::CountStar;
                 }
                 let (bound_arg, return_type) = match func {
@@ -769,7 +942,7 @@ impl<'a> AggRewriteCtx<'a> {
                         let a = bind_expr_simple(&args[0], self.scope)?;
                         let at = a.data_type();
                         let ret = match func {
-                            AggFunc::Count => LogicalType::Int64,
+                            AggFunc::Count | AggFunc::CountDistinct => LogicalType::Int64,
                             AggFunc::Sum => match at {
                                 LogicalType::Decimal64 { scale, .. }
                                 | LogicalType::Decimal128 { scale, .. } => {
@@ -815,6 +988,9 @@ impl<'a> AggRewriteCtx<'a> {
                     data_type: return_type,
                 })
             }
+            Expr::WindowCall { name, .. } => Err(EngineError::BindError(format!(
+                "window function '{name}(...) OVER' is not allowed in this clause"
+            ))),
             Expr::Ident(n) => Err(EngineError::BindError(format!(
                 "column '{n}' must appear in GROUP BY clause or be used in an aggregate function"
             ))),
@@ -978,14 +1154,20 @@ fn bind_aggregate_pipeline(
     }
     let num_groups = ctx.group_by.len();
 
-    // 2. Rewrite SELECT list over post-aggregate schema.
+    // 2. Rewrite SELECT list over post-aggregate schema (extracting any Window calls).
     let mut projections: Vec<(String, BoundExpr)> = Vec::new();
     let mut out_cols: Vec<ColumnDef> = Vec::new();
+    let mut windows: Vec<WindowCall> = Vec::new();
 
     for item in &stmt.projection {
         match item {
             SelectItem::Expr { expr, alias } => {
-                let bound = ctx.rewrite_post_agg(expr, num_groups)?;
+                let bound = bind_post_agg_expr_or_window(
+                    expr,
+                    &mut ctx,
+                    num_groups,
+                    &mut windows,
+                )?;
                 let name = alias
                     .clone()
                     .unwrap_or_else(|| default_expr_name(expr, projections.len()));
@@ -1017,9 +1199,21 @@ fn bind_aggregate_pipeline(
     };
 
     // 4. Rewrite ORDER BY over SELECT aliases first, then post-aggregate schema.
-    let order_keys = bind_order_keys(stmt, &mut projections, &mut out_cols, |expr| {
-        ctx.rewrite_post_agg(expr, num_groups)
+    let mut order_keys = bind_order_keys(stmt, &mut projections, &mut out_cols, |expr| {
+        bind_post_agg_expr_or_window(expr, &mut ctx, num_groups, &mut windows)
     })?;
+
+    // Remap window placeholders now that final `ctx.aggs.len()` is known.
+    let num_agg_out = num_groups + ctx.aggs.len();
+    for (_, pe) in &mut projections {
+        remap_window_placeholders(pe, num_agg_out);
+    }
+    for ok in &mut order_keys {
+        remap_window_placeholders(&mut ok.expr, num_agg_out);
+    }
+    for (oc, (_, pe)) in out_cols.iter_mut().zip(projections.iter()) {
+        oc.data_type = pe.data_type();
+    }
 
     // Build post-aggregate schema: [group_by_0..G, agg_0..A]
     let mut agg_cols = Vec::with_capacity(num_groups + ctx.aggs.len());
@@ -1034,13 +1228,29 @@ fn bind_aggregate_pipeline(
     let mut plan = LogicalPlan::Aggregate {
         group_by: ctx.group_by,
         aggs: ctx.aggs,
-        schema: agg_schema,
+        schema: agg_schema.clone(),
         input: Box::new(input),
     };
 
     if let Some(having) = having_bound {
         plan = LogicalPlan::Filter {
             predicate: having,
+            input: Box::new(plan),
+        };
+    }
+
+    if !windows.is_empty() {
+        let mut win_cols = agg_schema.columns;
+        for (i, w) in windows.iter().enumerate() {
+            win_cols.push(ColumnDef::new(
+                format!("__win_{i}"),
+                w.return_type.clone(),
+                true,
+            ));
+        }
+        plan = LogicalPlan::Window {
+            exprs: windows,
+            schema: Schema::new(win_cols),
             input: Box::new(plan),
         };
     }
@@ -1105,6 +1315,11 @@ fn expr_contains_agg(expr: &Expr) -> bool {
         Expr::FunctionCall { name, args, .. } => {
             AggFunc::from_name(name).is_some() || args.iter().any(expr_contains_agg)
         }
+        Expr::WindowCall { args, over, .. } => {
+            args.iter().any(expr_contains_agg)
+                || over.partition_by.iter().any(expr_contains_agg)
+                || over.order_by.iter().any(|o| expr_contains_agg(&o.expr))
+        }
         Expr::UnaryOp { expr, .. }
         | Expr::IsNull { expr, .. }
         | Expr::Cast { expr, .. } => expr_contains_agg(expr),
@@ -1140,6 +1355,7 @@ fn default_expr_name(expr: &Expr, idx: usize) -> String {
                 format!("{name}_{idx}")
             }
         }
+        Expr::WindowCall { name, .. } => format!("{name}_{idx}"),
         _ => format!("col_{idx}"),
     }
 }
@@ -1284,9 +1500,596 @@ fn bind_expr_simple(expr: &Expr, scope: &Scope) -> Result<BoundExpr> {
                 data_type: result_type,
             })
         }
-        Expr::FunctionCall { name, .. } => Err(EngineError::BindError(format!(
-            "aggregate/function '{name}(...)' is not allowed in this clause"
+        Expr::FunctionCall {
+            name,
+            args,
+            wildcard,
+            distinct,
+        } => {
+            if let Some(sfunc) = ScalarFunc::from_name(name) {
+                if *wildcard || *distinct {
+                    return Err(EngineError::BindError(format!(
+                        "scalar function '{name}' does not support * or DISTINCT"
+                    )));
+                }
+                let mut bound_args = Vec::with_capacity(args.len());
+                for a in args {
+                    bound_args.push(bind_expr_simple(a, scope)?);
+                }
+                bind_scalar_func(sfunc, bound_args)
+            } else {
+                Err(EngineError::BindError(format!(
+                    "aggregate/function '{name}(...)' is not allowed in this clause"
+                )))
+            }
+        }
+        Expr::WindowCall { name, .. } => Err(EngineError::BindError(format!(
+            "window function '{name}(...) OVER' is not allowed in this clause"
         ))),
+    }
+}
+
+fn bind_scalar_func(func: ScalarFunc, mut args: Vec<BoundExpr>) -> Result<BoundExpr> {
+    let data_type = match func {
+        ScalarFunc::Coalesce => {
+            if args.is_empty() {
+                return Err(EngineError::BindError(
+                    "COALESCE expects at least 1 argument".to_string(),
+                ));
+            }
+            let mut ty = LogicalType::Null;
+            for a in &args {
+                ty = ty.common_supertype(&a.data_type())?;
+            }
+            args = args.into_iter().map(|a| maybe_cast(a, &ty)).collect();
+            ty
+        }
+        ScalarFunc::Round => {
+            if args.is_empty() || args.len() > 2 {
+                return Err(EngineError::BindError(format!(
+                    "ROUND expects 1 or 2 arguments, got {}",
+                    args.len()
+                )));
+            }
+            if args.len() == 2
+                && !matches!(
+                    args[1].data_type(),
+                    LogicalType::Int32 | LogicalType::Int64 | LogicalType::Null
+                )
+            {
+                return Err(EngineError::TypeError(format!(
+                    "ROUND precision must be an integer, got {}",
+                    args[1].data_type()
+                )));
+            }
+            match args[0].data_type() {
+                LogicalType::Decimal64 { precision, scale } => {
+                    LogicalType::Decimal64 { precision, scale }
+                }
+                LogicalType::Decimal128 { precision, scale } => {
+                    LogicalType::Decimal128 { precision, scale }
+                }
+                LogicalType::Float64 | LogicalType::Int32 | LogicalType::Int64 => {
+                    LogicalType::Float64
+                }
+                LogicalType::Null => LogicalType::Null,
+                other => {
+                    return Err(EngineError::TypeError(format!(
+                        "ROUND unsupported for type {other}"
+                    )));
+                }
+            }
+        }
+        ScalarFunc::Substring => {
+            if args.len() != 2 && args.len() != 3 {
+                return Err(EngineError::BindError(format!(
+                    "SUBSTRING expects 2 or 3 arguments, got {}",
+                    args.len()
+                )));
+            }
+            if !matches!(args[0].data_type(), LogicalType::Utf8 | LogicalType::Null) {
+                return Err(EngineError::TypeError(format!(
+                    "SUBSTRING expects VARCHAR, got {}",
+                    args[0].data_type()
+                )));
+            }
+            LogicalType::Utf8
+        }
+        ScalarFunc::Lower | ScalarFunc::Upper => {
+            if args.len() != 1 {
+                return Err(EngineError::BindError(format!(
+                    "{} expects exactly 1 argument, got {}",
+                    func.display_name(),
+                    args.len()
+                )));
+            }
+            if !matches!(args[0].data_type(), LogicalType::Utf8 | LogicalType::Null) {
+                return Err(EngineError::TypeError(format!(
+                    "{} expects VARCHAR, got {}",
+                    func.display_name(),
+                    args[0].data_type()
+                )));
+            }
+            LogicalType::Utf8
+        }
+        ScalarFunc::ExtractYear | ScalarFunc::ExtractMonth | ScalarFunc::ExtractDay => {
+            if args.len() != 1 {
+                return Err(EngineError::BindError(format!(
+                    "{} expects exactly 1 argument, got {}",
+                    func.display_name(),
+                    args.len()
+                )));
+            }
+            if !matches!(args[0].data_type(), LogicalType::Date32 | LogicalType::Null) {
+                return Err(EngineError::TypeError(format!(
+                    "EXTRACT expects DATE, got {}",
+                    args[0].data_type()
+                )));
+            }
+            LogicalType::Int64
+        }
+    };
+    Ok(BoundExpr::ScalarFunc {
+        func,
+        args,
+        data_type,
+    })
+}
+
+fn bind_window_call(
+    name: &str,
+    args: &[Expr],
+    wildcard: bool,
+    over: &WindowSpec,
+    mut bind_sub: impl FnMut(&Expr) -> Result<BoundExpr>,
+) -> Result<WindowCall> {
+    let Some(mut func) = WindowFunc::from_name(name) else {
+        return Err(EngineError::BindError(format!(
+            "unsupported window function '{name}(...)'"
+        )));
+    };
+    if func == WindowFunc::Count && wildcard {
+        func = WindowFunc::CountStar;
+    }
+    let (arg, return_type) = match func {
+        WindowFunc::RowNumber | WindowFunc::Rank | WindowFunc::DenseRank => {
+            if !args.is_empty() || wildcard {
+                return Err(EngineError::BindError(format!(
+                    "{name}() takes no arguments"
+                )));
+            }
+            (None, LogicalType::Int64)
+        }
+        WindowFunc::CountStar => (None, LogicalType::Int64),
+        WindowFunc::Count => {
+            if args.len() != 1 {
+                return Err(EngineError::BindError(format!(
+                    "COUNT window function expects 1 argument, got {}",
+                    args.len()
+                )));
+            }
+            (Some(bind_sub(&args[0])?), LogicalType::Int64)
+        }
+        WindowFunc::Sum => {
+            if args.len() != 1 {
+                return Err(EngineError::BindError(format!(
+                    "SUM window function expects 1 argument, got {}",
+                    args.len()
+                )));
+            }
+            let a = bind_sub(&args[0])?;
+            let ret = match a.data_type() {
+                LogicalType::Decimal64 { scale, .. } | LogicalType::Decimal128 { scale, .. } => {
+                    LogicalType::Decimal128 {
+                        precision: 38,
+                        scale,
+                    }
+                }
+                LogicalType::Int32 | LogicalType::Int64 => LogicalType::Int64,
+                LogicalType::Float64 => LogicalType::Float64,
+                LogicalType::Null => LogicalType::Null,
+                other => {
+                    return Err(EngineError::TypeError(format!(
+                        "SUM window unsupported for type {other}"
+                    )));
+                }
+            };
+            (Some(a), ret)
+        }
+    };
+
+    let mut partition_by = Vec::with_capacity(over.partition_by.len());
+    for p in &over.partition_by {
+        partition_by.push(bind_sub(p)?);
+    }
+    let mut order_by = Vec::with_capacity(over.order_by.len());
+    for o in &over.order_by {
+        order_by.push(SortKey {
+            expr: bind_sub(&o.expr)?,
+            asc: o.asc,
+            nulls_first: o.nulls_first.unwrap_or(false),
+        });
+    }
+    Ok(WindowCall {
+        func,
+        arg,
+        partition_by,
+        order_by,
+        return_type,
+    })
+}
+
+fn bind_expr_with_windows(
+    expr: &Expr,
+    windows: &mut Vec<WindowCall>,
+    base_cols: usize,
+    mut bind_sub: impl FnMut(&Expr) -> Result<BoundExpr>,
+) -> Result<BoundExpr> {
+    fn inner(
+        expr: &Expr,
+        windows: &mut Vec<WindowCall>,
+        base_cols: usize,
+        bind_sub: &mut impl FnMut(&Expr) -> Result<BoundExpr>,
+    ) -> Result<BoundExpr> {
+        match expr {
+            Expr::WindowCall {
+                name,
+                args,
+                wildcard,
+                over,
+            } => {
+                let wc = bind_window_call(name, args, *wildcard, over, &mut *bind_sub)?;
+                let idx = base_cols + windows.len();
+                let ty = wc.return_type.clone();
+                let col_name = format!("__win_{}", windows.len());
+                windows.push(wc);
+                Ok(BoundExpr::ColumnRef {
+                    index: idx,
+                    name: col_name,
+                    data_type: ty,
+                })
+            }
+            Expr::UnaryOp { op, expr: sub } => {
+                let b = inner(sub, windows, base_cols, bind_sub)?;
+                bind_unary_op(*op, b)
+            }
+            Expr::BinaryOp { left, op, right } => {
+                let l = inner(left, windows, base_cols, bind_sub)?;
+                let r = inner(right, windows, base_cols, bind_sub)?;
+                bind_binary_op(l, *op, r)
+            }
+            Expr::Cast {
+                expr: sub,
+                target_type,
+            } => {
+                let b = inner(sub, windows, base_cols, bind_sub)?;
+                Ok(BoundExpr::Cast {
+                    expr: Box::new(b),
+                    target_type: target_type.clone(),
+                })
+            }
+            Expr::IsNull {
+                expr: sub,
+                negated,
+            } => {
+                let b = inner(sub, windows, base_cols, bind_sub)?;
+                Ok(BoundExpr::IsNull {
+                    expr: Box::new(b),
+                    negated: *negated,
+                })
+            }
+            Expr::Between {
+                expr: x,
+                low,
+                high,
+                negated,
+            } => {
+                let bx = inner(x, windows, base_cols, bind_sub)?;
+                let blo = inner(low, windows, base_cols, bind_sub)?;
+                let bhi = inner(high, windows, base_cols, bind_sub)?;
+                let ge = bind_binary_op(bx.clone(), BinaryOp::GtEq, blo)?;
+                let le = bind_binary_op(bx, BinaryOp::LtEq, bhi)?;
+                let conj = bind_binary_op(ge, BinaryOp::And, le)?;
+                if *negated {
+                    Ok(BoundExpr::UnaryOp {
+                        op: UnaryOp::Not,
+                        expr: Box::new(conj),
+                        data_type: LogicalType::Boolean,
+                    })
+                } else {
+                    Ok(conj)
+                }
+            }
+            Expr::InList {
+                expr: x,
+                list,
+                negated,
+            } => {
+                let bx = inner(x, windows, base_cols, bind_sub)?;
+                let mut items = Vec::with_capacity(list.len());
+                for item in list {
+                    items.push(inner(item, windows, base_cols, bind_sub)?);
+                }
+                Ok(BoundExpr::InList {
+                    expr: Box::new(bx),
+                    list: items,
+                    negated: *negated,
+                })
+            }
+            Expr::Like {
+                expr: x,
+                pattern,
+                negated,
+            } => {
+                let bx = inner(x, windows, base_cols, bind_sub)?;
+                let bp = inner(pattern, windows, base_cols, bind_sub)?;
+                Ok(BoundExpr::Like {
+                    expr: Box::new(bx),
+                    pattern: Box::new(bp),
+                    negated: *negated,
+                })
+            }
+            Expr::Case {
+                when_then,
+                else_expr,
+            } => {
+                let mut branches = Vec::with_capacity(when_then.len());
+                let mut result_type = LogicalType::Null;
+                for (w, t) in when_then {
+                    let bw = inner(w, windows, base_cols, bind_sub)?;
+                    let bt = inner(t, windows, base_cols, bind_sub)?;
+                    result_type = result_type.common_supertype(&bt.data_type())?;
+                    branches.push((bw, bt));
+                }
+                let belse = match else_expr {
+                    Some(e) => {
+                        let be = inner(e, windows, base_cols, bind_sub)?;
+                        result_type = result_type.common_supertype(&be.data_type())?;
+                        Some(Box::new(be))
+                    }
+                    None => None,
+                };
+                Ok(BoundExpr::Case {
+                    when_then: branches,
+                    else_expr: belse,
+                    data_type: result_type,
+                })
+            }
+            Expr::FunctionCall {
+                name,
+                args,
+                wildcard,
+                distinct,
+            } => {
+                if let Some(sfunc) = ScalarFunc::from_name(name)
+                    && !*wildcard
+                    && !*distinct
+                {
+                    let mut bargs = Vec::with_capacity(args.len());
+                    for a in args {
+                        bargs.push(inner(a, windows, base_cols, bind_sub)?);
+                    }
+                    bind_scalar_func(sfunc, bargs)
+                } else {
+                    bind_sub(expr)
+                }
+            }
+            _ => bind_sub(expr),
+        }
+    }
+    inner(expr, windows, base_cols, &mut bind_sub)
+}
+
+const WIN_PLACEHOLDER_BASE: usize = 1_000_000;
+
+fn bind_post_agg_expr_or_window(
+    expr: &Expr,
+    ctx: &mut AggRewriteCtx<'_>,
+    num_groups: usize,
+    windows: &mut Vec<WindowCall>,
+) -> Result<BoundExpr> {
+    if let Ok(candidate) = bind_expr_simple(expr, ctx.scope)
+        && let Some(g_idx) = ctx.find_group_index(&candidate)
+    {
+        return Ok(BoundExpr::ColumnRef {
+            index: g_idx,
+            name: ctx.group_names[g_idx].clone(),
+            data_type: ctx.group_by[g_idx].data_type(),
+        });
+    }
+    match expr {
+        Expr::WindowCall {
+            name,
+            args,
+            wildcard,
+            over,
+        } => {
+            let wc = bind_window_call(name, args, *wildcard, over, |e| {
+                ctx.rewrite_post_agg(e, num_groups)
+            })?;
+            let wi = windows.len();
+            let ty = wc.return_type.clone();
+            windows.push(wc);
+            Ok(BoundExpr::ColumnRef {
+                index: WIN_PLACEHOLDER_BASE + wi,
+                name: format!("__win_{wi}"),
+                data_type: ty,
+            })
+        }
+        Expr::BinaryOp { left, op, right } => {
+            let l = bind_post_agg_expr_or_window(left, ctx, num_groups, windows)?;
+            let r = bind_post_agg_expr_or_window(right, ctx, num_groups, windows)?;
+            bind_binary_op(l, *op, r)
+        }
+        Expr::UnaryOp { op, expr: sub } => {
+            let b = bind_post_agg_expr_or_window(sub, ctx, num_groups, windows)?;
+            bind_unary_op(*op, b)
+        }
+        Expr::Cast {
+            expr: sub,
+            target_type,
+        } => {
+            let b = bind_post_agg_expr_or_window(sub, ctx, num_groups, windows)?;
+            Ok(BoundExpr::Cast {
+                expr: Box::new(b),
+                target_type: target_type.clone(),
+            })
+        }
+        Expr::IsNull {
+            expr: sub,
+            negated,
+        } => {
+            let b = bind_post_agg_expr_or_window(sub, ctx, num_groups, windows)?;
+            Ok(BoundExpr::IsNull {
+                expr: Box::new(b),
+                negated: *negated,
+            })
+        }
+        Expr::Between {
+            expr: x,
+            low,
+            high,
+            negated,
+        } => {
+            let bx = bind_post_agg_expr_or_window(x, ctx, num_groups, windows)?;
+            let blo = bind_post_agg_expr_or_window(low, ctx, num_groups, windows)?;
+            let bhi = bind_post_agg_expr_or_window(high, ctx, num_groups, windows)?;
+            let ge = bind_binary_op(bx.clone(), BinaryOp::GtEq, blo)?;
+            let le = bind_binary_op(bx, BinaryOp::LtEq, bhi)?;
+            let conj = bind_binary_op(ge, BinaryOp::And, le)?;
+            if *negated {
+                Ok(BoundExpr::UnaryOp {
+                    op: UnaryOp::Not,
+                    expr: Box::new(conj),
+                    data_type: LogicalType::Boolean,
+                })
+            } else {
+                Ok(conj)
+            }
+        }
+        Expr::InList {
+            expr: x,
+            list,
+            negated,
+        } => {
+            let bx = bind_post_agg_expr_or_window(x, ctx, num_groups, windows)?;
+            let mut items = Vec::with_capacity(list.len());
+            for item in list {
+                items.push(bind_post_agg_expr_or_window(item, ctx, num_groups, windows)?);
+            }
+            Ok(BoundExpr::InList {
+                expr: Box::new(bx),
+                list: items,
+                negated: *negated,
+            })
+        }
+        Expr::Like {
+            expr: x,
+            pattern,
+            negated,
+        } => {
+            let bx = bind_post_agg_expr_or_window(x, ctx, num_groups, windows)?;
+            let bp = bind_post_agg_expr_or_window(pattern, ctx, num_groups, windows)?;
+            Ok(BoundExpr::Like {
+                expr: Box::new(bx),
+                pattern: Box::new(bp),
+                negated: *negated,
+            })
+        }
+        Expr::Case {
+            when_then,
+            else_expr,
+        } => {
+            let mut branches = Vec::with_capacity(when_then.len());
+            let mut result_type = LogicalType::Null;
+            for (w, t) in when_then {
+                let bw = bind_post_agg_expr_or_window(w, ctx, num_groups, windows)?;
+                let bt = bind_post_agg_expr_or_window(t, ctx, num_groups, windows)?;
+                result_type = result_type.common_supertype(&bt.data_type())?;
+                branches.push((bw, bt));
+            }
+            let belse = match else_expr {
+                Some(e) => {
+                    let be = bind_post_agg_expr_or_window(e, ctx, num_groups, windows)?;
+                    result_type = result_type.common_supertype(&be.data_type())?;
+                    Some(Box::new(be))
+                }
+                None => None,
+            };
+            Ok(BoundExpr::Case {
+                when_then: branches,
+                else_expr: belse,
+                data_type: result_type,
+            })
+        }
+        Expr::FunctionCall {
+            name,
+            args,
+            wildcard,
+            distinct,
+        } => {
+            if let Some(sfunc) = ScalarFunc::from_name(name)
+                && !*wildcard
+                && !*distinct
+            {
+                let mut bargs = Vec::with_capacity(args.len());
+                for a in args {
+                    bargs.push(bind_post_agg_expr_or_window(a, ctx, num_groups, windows)?);
+                }
+                bind_scalar_func(sfunc, bargs)
+            } else {
+                ctx.rewrite_post_agg(expr, num_groups)
+            }
+        }
+        _ => ctx.rewrite_post_agg(expr, num_groups),
+    }
+}
+
+fn remap_window_placeholders(expr: &mut BoundExpr, base_col_idx: usize) {
+    match expr {
+        BoundExpr::ColumnRef { index, .. } => {
+            if *index >= WIN_PLACEHOLDER_BASE {
+                *index = base_col_idx + (*index - WIN_PLACEHOLDER_BASE);
+            }
+        }
+        BoundExpr::UnaryOp { expr: e, .. }
+        | BoundExpr::IsNull { expr: e, .. }
+        | BoundExpr::Cast { expr: e, .. } => remap_window_placeholders(e, base_col_idx),
+        BoundExpr::BinaryOp { left, right, .. } => {
+            remap_window_placeholders(left, base_col_idx);
+            remap_window_placeholders(right, base_col_idx);
+        }
+        BoundExpr::InList { expr: e, list, .. } => {
+            remap_window_placeholders(e, base_col_idx);
+            for item in list {
+                remap_window_placeholders(item, base_col_idx);
+            }
+        }
+        BoundExpr::Like {
+            expr: e, pattern, ..
+        } => {
+            remap_window_placeholders(e, base_col_idx);
+            remap_window_placeholders(pattern, base_col_idx);
+        }
+        BoundExpr::Case {
+            when_then,
+            else_expr,
+            ..
+        } => {
+            for (w, t) in when_then {
+                remap_window_placeholders(w, base_col_idx);
+                remap_window_placeholders(t, base_col_idx);
+            }
+            if let Some(e) = else_expr {
+                remap_window_placeholders(e, base_col_idx);
+            }
+        }
+        BoundExpr::ScalarFunc { args, .. } => {
+            for a in args {
+                remap_window_placeholders(a, base_col_idx);
+            }
+        }
+        BoundExpr::Literal(_) => {}
     }
 }
 

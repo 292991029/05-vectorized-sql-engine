@@ -84,6 +84,15 @@ pub fn reorder_joins(plan: LogicalPlan) -> LogicalPlan {
             offset,
             input: Box::new(reorder_joins(*input)),
         },
+        LogicalPlan::Window {
+            exprs,
+            schema,
+            input,
+        } => LogicalPlan::Window {
+            exprs,
+            schema,
+            input: Box::new(reorder_joins(*input)),
+        },
         scan @ LogicalPlan::Scan { .. } => scan,
     }
 }
@@ -95,7 +104,9 @@ pub fn estimate_cardinality(plan: &LogicalPlan) -> Option<f64> {
             let base = estimate_cardinality(input)?;
             Some((base * estimate_selectivity(predicate)).max(1.0))
         }
-        LogicalPlan::Projection { input, .. } | LogicalPlan::Sort { input, .. } => {
+        LogicalPlan::Projection { input, .. }
+        | LogicalPlan::Sort { input, .. }
+        | LogicalPlan::Window { input, .. } => {
             estimate_cardinality(input)
         }
         LogicalPlan::Aggregate { group_by, input, .. } => {

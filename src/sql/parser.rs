@@ -1,7 +1,7 @@
 use crate::error::{EngineError, Result, Span};
 use crate::sql::ast::{
-    BinaryOp, ExplainMode, Expr, IntervalUnit, JoinType, OrderByItem, SelectItem, SelectStmt,
-    Statement, TableFactor, UnaryOp,
+    BinaryOp, Cte, ExplainMode, Expr, IntervalUnit, JoinType, OrderByItem, SelectItem, SelectStmt,
+    Statement, TableFactor, UnaryOp, WindowSpec,
 };
 use crate::sql::lexer::tokenize;
 use crate::sql::token::{Keyword, Token, TokenKind};
@@ -134,6 +134,20 @@ impl Parser {
     }
 
     fn parse_select(&mut self) -> Result<SelectStmt> {
+        let mut ctes = Vec::new();
+        if self.match_keyword(Keyword::With) {
+            loop {
+                let name = self.expect_ident()?;
+                self.expect_keyword(Keyword::As)?;
+                self.expect_kind(&TokenKind::LParen)?;
+                let query = self.parse_select()?;
+                self.expect_kind(&TokenKind::RParen)?;
+                ctes.push(Cte { name, query });
+                if !self.match_kind(&TokenKind::Comma) {
+                    break;
+                }
+            }
+        }
         self.expect_keyword(Keyword::Select)?;
         let distinct = self.match_keyword(Keyword::Distinct);
 
@@ -178,42 +192,12 @@ impl Parser {
             None
         };
 
-        let mut order_by = Vec::new();
-        if self.match_keyword(Keyword::Order) {
+        let order_by = if self.match_keyword(Keyword::Order) {
             self.expect_keyword(Keyword::By)?;
-            loop {
-                let expr = self.parse_expr(0)?;
-                let asc = if self.match_keyword(Keyword::Desc) {
-                    false
-                } else {
-                    self.match_keyword(Keyword::Asc);
-                    true
-                };
-                let nulls_first = if self.match_keyword(Keyword::Nulls) {
-                    if self.match_keyword(Keyword::First) {
-                        Some(true)
-                    } else if self.match_keyword(Keyword::Last) {
-                        Some(false)
-                    } else {
-                        let tok = self.peek();
-                        return Err(EngineError::ParseError {
-                            message: "expected FIRST or LAST after NULLS".to_string(),
-                            span: tok.span,
-                        });
-                    }
-                } else {
-                    None
-                };
-                order_by.push(OrderByItem {
-                    expr,
-                    asc,
-                    nulls_first,
-                });
-                if !self.match_kind(&TokenKind::Comma) {
-                    break;
-                }
-            }
-        }
+            self.parse_order_by_items()?
+        } else {
+            Vec::new()
+        };
 
         let limit = if self.match_keyword(Keyword::Limit) {
             Some(self.parse_usize_lit()?)
@@ -228,6 +212,7 @@ impl Parser {
         };
 
         Ok(SelectStmt {
+            ctes,
             distinct,
             projection,
             from,
@@ -237,6 +222,68 @@ impl Parser {
             order_by,
             limit,
             offset,
+        })
+    }
+
+    fn parse_order_by_items(&mut self) -> Result<Vec<OrderByItem>> {
+        let mut order_by = Vec::new();
+        loop {
+            let expr = self.parse_expr(0)?;
+            let asc = if self.match_keyword(Keyword::Desc) {
+                false
+            } else {
+                self.match_keyword(Keyword::Asc);
+                true
+            };
+            let nulls_first = if self.match_keyword(Keyword::Nulls) {
+                if self.match_keyword(Keyword::First) {
+                    Some(true)
+                } else if self.match_keyword(Keyword::Last) {
+                    Some(false)
+                } else {
+                    let tok = self.peek();
+                    return Err(EngineError::ParseError {
+                        message: "expected FIRST or LAST after NULLS".to_string(),
+                        span: tok.span,
+                    });
+                }
+            } else {
+                None
+            };
+            order_by.push(OrderByItem {
+                expr,
+                asc,
+                nulls_first,
+            });
+            if !self.match_kind(&TokenKind::Comma) {
+                break;
+            }
+        }
+        Ok(order_by)
+    }
+
+    fn parse_window_spec(&mut self) -> Result<WindowSpec> {
+        self.expect_kind(&TokenKind::LParen)?;
+        let mut partition_by = Vec::new();
+        if self.match_keyword(Keyword::Partition) {
+            self.expect_keyword(Keyword::By)?;
+            loop {
+                partition_by.push(self.parse_expr(0)?);
+                if !self.match_kind(&TokenKind::Comma) {
+                    break;
+                }
+            }
+        }
+        let order_by = if self.match_keyword(Keyword::Order) {
+            self.expect_keyword(Keyword::By)?;
+            self.parse_order_by_items()?
+        } else {
+            Vec::new()
+        };
+        self.expect_kind(&TokenKind::RParen)?;
+        Ok(WindowSpec {
+            partition_by,
+            order_by,
         })
     }
 
@@ -588,6 +635,31 @@ impl Parser {
                     else_expr,
                 })
             }
+            TokenKind::Keyword(Keyword::Extract) => {
+                self.advance();
+                self.expect_kind(&TokenKind::LParen)?;
+                let field_tok = self.advance();
+                let fn_name = match field_tok.kind {
+                    TokenKind::Keyword(Keyword::Year) => "EXTRACT_YEAR",
+                    TokenKind::Keyword(Keyword::Month) => "EXTRACT_MONTH",
+                    TokenKind::Keyword(Keyword::Day) => "EXTRACT_DAY",
+                    _ => {
+                        return Err(EngineError::ParseError {
+                            message: "expected YEAR, MONTH, or DAY in EXTRACT(...)".to_string(),
+                            span: field_tok.span,
+                        });
+                    }
+                };
+                self.expect_keyword(Keyword::From)?;
+                let arg = self.parse_expr(0)?;
+                self.expect_kind(&TokenKind::RParen)?;
+                Ok(Expr::FunctionCall {
+                    name: fn_name.to_string(),
+                    args: vec![arg],
+                    wildcard: false,
+                    distinct: false,
+                })
+            }
             TokenKind::Ident(name) => {
                 self.advance();
                 if self.match_kind(&TokenKind::LParen) {
@@ -607,12 +679,29 @@ impl Parser {
                         }
                         self.expect_kind(&TokenKind::RParen)?;
                     }
-                    Ok(Expr::FunctionCall {
-                        name: name.to_ascii_uppercase(),
-                        args,
-                        wildcard,
-                        distinct,
-                    })
+                    let upper = name.to_ascii_uppercase();
+                    if self.match_keyword(Keyword::Over) {
+                        if distinct {
+                            return Err(EngineError::ParseError {
+                                message: "DISTINCT is not supported in window functions".to_string(),
+                                span: tok.span,
+                            });
+                        }
+                        let over = self.parse_window_spec()?;
+                        Ok(Expr::WindowCall {
+                            name: upper,
+                            args,
+                            wildcard,
+                            over,
+                        })
+                    } else {
+                        Ok(Expr::FunctionCall {
+                            name: upper,
+                            args,
+                            wildcard,
+                            distinct,
+                        })
+                    }
                 } else if self.match_kind(&TokenKind::Dot) {
                     let col = self.expect_ident()?;
                     Ok(Expr::QualifiedIdent {
