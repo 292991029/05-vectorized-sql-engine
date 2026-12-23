@@ -201,6 +201,12 @@ impl ColBuilder {
                 scale,
                 ValidityMask::all_valid(),
             ),
+            LogicalType::Decimal128 { precision, scale } => Self::Decimal64(
+                Vec::with_capacity(VECTOR_SIZE),
+                precision,
+                scale,
+                ValidityMask::all_valid(),
+            ),
             LogicalType::Date32 => Self::Date32(Vec::with_capacity(VECTOR_SIZE), ValidityMask::all_valid()),
             LogicalType::Interval => {
                 Self::Interval(Vec::with_capacity(VECTOR_SIZE), ValidityMask::all_valid())

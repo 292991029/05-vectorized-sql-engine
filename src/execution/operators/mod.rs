@@ -1,7 +1,11 @@
 pub mod filter;
+pub mod hash_agg;
+pub mod hash_join;
 pub mod limit;
 pub mod project;
 pub mod scan;
+pub mod sort;
+pub mod topn;
 
 use crate::error::Result;
 use crate::execution::metrics::OperatorMetrics;

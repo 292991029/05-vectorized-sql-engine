@@ -9,7 +9,7 @@ pub use ast::{
     BinaryOp, ExplainMode, Expr, IntervalUnit, JoinType, OrderByItem, SelectItem, SelectStmt,
     Statement, TableFactor, UnaryOp,
 };
-pub use binder::{BoundExpr, BoundSelect, bind_select};
+pub use binder::{AggCall, AggFunc, BoundExpr, SortKey, bind_select};
 pub use catalog::{Catalog, TableSource};
 pub use lexer::tokenize;
 pub use parser::parse_sql;

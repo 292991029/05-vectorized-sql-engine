@@ -1,6 +1,6 @@
 use crate::cli::formatter::{format_csv, format_table};
 use crate::error::format_error_with_sql;
-use crate::{Engine, QueryResult};
+use crate::{Engine, ExecutionEngine, QueryResult};
 use std::io::{BufRead, Write};
 use std::path::Path;
 
@@ -40,7 +40,7 @@ pub fn run_repl<R: BufRead, W: Write>(
         )?;
         writeln!(
             output,
-            "Type SQL ending with ';' or meta-commands (.register, .open, .tables, .schema, .timer, .explain, .exit)."
+            "Type SQL ending with ';' or meta-commands (.register, .open, .tables, .schema, .engine, .timer, .explain, .exit)."
         )?;
     }
 
@@ -166,6 +166,23 @@ fn handle_meta_command<W: Write>(
                 }
             } else {
                 writeln!(output, "Error: unknown table '{}'", parts[1])?;
+            }
+        }
+        ".engine" => {
+            if let Some(&arg) = parts.get(1) {
+                match arg.to_ascii_lowercase().as_str() {
+                    "vectorized" => {
+                        engine.set_engine(ExecutionEngine::Vectorized);
+                        writeln!(output, "engine: vectorized")?;
+                    }
+                    "row" => {
+                        engine.set_engine(ExecutionEngine::Row);
+                        writeln!(output, "engine: row")?;
+                    }
+                    _ => writeln!(output, "Usage: .engine vectorized|row")?,
+                }
+            } else {
+                writeln!(output, "engine: {:?}", engine.engine_mode())?;
             }
         }
         ".timer" => {

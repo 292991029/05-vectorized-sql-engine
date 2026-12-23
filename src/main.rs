@@ -1,7 +1,7 @@
 use std::io::{self, IsTerminal};
 use std::path::Path;
 use vec_sql::cli::{OutputFormat, ReplConfig, execute_and_print, run_repl};
-use vec_sql::Engine;
+use vec_sql::{Engine, ExecutionEngine};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -64,6 +64,20 @@ fn main() {
                     }
                 }
             }
+            "--engine" => {
+                i += 1;
+                match args.get(i).map(|s| s.to_ascii_lowercase()).as_deref() {
+                    Some("vectorized") => engine.set_engine(ExecutionEngine::Vectorized),
+                    Some("row") => engine.set_engine(ExecutionEngine::Row),
+                    _ => {
+                        eprintln!("Error: --engine expects 'vectorized' or 'row'");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            "--no-opt" => {
+                engine.set_optimize(false);
+            }
             "--timer" => {
                 cfg.timer = true;
             }
@@ -80,6 +94,8 @@ fn main() {
                        --register <name>=<path> Register a CSV or Parquet file (repeatable)\n\
                        --open <dir>             Register all CSV/Parquet files in directory\n\
                        --format <table|csv>     Output format (default: table)\n\
+                       --engine <vec|row>       Execution engine (vectorized or row)\n\
+                       --no-opt                 Disable RBO optimizer\n\
                        --timer / --no-timer     Toggle query elapsed time output\n\
                        -h, --help               Show this help"
                 );

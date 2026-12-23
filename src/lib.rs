@@ -1,3 +1,4 @@
+pub mod baseline;
 pub mod cli;
 pub mod error;
 pub mod execution;
@@ -6,15 +7,23 @@ pub mod sql;
 pub mod storage;
 pub mod types;
 
+use baseline::execute_row_plan;
 pub use error::{EngineError, Result, Span, format_error_with_sql};
 use planner::{
-    LogicalPlan, PhysicalPlanner, format_logical_plan, format_physical_explain_analyze,
-    format_physical_plan,
+    PhysicalPlanner, format_logical_plan, format_physical_explain_analyze, format_physical_plan,
+    optimize,
 };
 use sql::{Catalog, ExplainMode, Statement, bind_select, parse_sql};
-use storage::Schema;
 use std::time::Instant;
+use storage::Schema;
 use types::DataChunk;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExecutionEngine {
+    #[default]
+    Vectorized,
+    Row,
+}
 
 #[derive(Debug)]
 pub enum QueryResult {
@@ -30,6 +39,8 @@ pub enum QueryResult {
 #[derive(Debug, Default)]
 pub struct Engine {
     catalog: Catalog,
+    engine_mode: ExecutionEngine,
+    disable_optimizer: bool,
 }
 
 impl Engine {
@@ -45,30 +56,58 @@ impl Engine {
         &mut self.catalog
     }
 
+    pub fn engine_mode(&self) -> ExecutionEngine {
+        self.engine_mode
+    }
+
+    pub fn set_engine(&mut self, mode: ExecutionEngine) {
+        self.engine_mode = mode;
+    }
+
+    pub fn set_optimize(&mut self, enabled: bool) {
+        self.disable_optimizer = !enabled;
+    }
+
     pub fn execute_sql(&mut self, sql_text: &str) -> Result<QueryResult> {
         let t0 = Instant::now();
         let stmt = parse_sql(sql_text)?;
 
         match stmt {
             Statement::Select(select) => {
-                let bound = bind_select(&select, &self.catalog)?;
-                let logical = LogicalPlan::from_bound_select(bound);
-                let mut root = PhysicalPlanner::plan(&logical)?;
-                let schema = root.schema().clone();
-                root.open()?;
-                let mut chunks = Vec::new();
-                while let Some(chunk) = root.next_chunk()? {
-                    chunks.push(chunk);
+                let mut logical = bind_select(&select, &self.catalog)?;
+                if !self.disable_optimizer {
+                    logical = optimize(logical);
                 }
-                Ok(QueryResult::Rows {
-                    schema,
-                    chunks,
-                    elapsed_ns: t0.elapsed().as_nanos() as u64,
-                })
+                match self.engine_mode {
+                    ExecutionEngine::Vectorized => {
+                        let mut root = PhysicalPlanner::plan(&logical)?;
+                        let schema = root.schema().clone();
+                        root.open()?;
+                        let mut chunks = Vec::new();
+                        while let Some(chunk) = root.next_chunk()? {
+                            chunks.push(chunk);
+                        }
+                        Ok(QueryResult::Rows {
+                            schema,
+                            chunks,
+                            elapsed_ns: t0.elapsed().as_nanos() as u64,
+                        })
+                    }
+                    ExecutionEngine::Row => {
+                        let (schema, chunks) = execute_row_plan(&logical)?;
+                        Ok(QueryResult::Rows {
+                            schema,
+                            chunks,
+                            elapsed_ns: t0.elapsed().as_nanos() as u64,
+                        })
+                    }
+                }
             }
             Statement::Explain { mode, stmt } => {
-                let bound = bind_select(&stmt, &self.catalog)?;
-                let logical = LogicalPlan::from_bound_select(bound);
+                let mut logical = bind_select(&stmt, &self.catalog)?;
+                if !self.disable_optimizer {
+                    logical = optimize(logical);
+                }
                 match mode {
                     ExplainMode::Logical => Ok(QueryResult::Explain(format_logical_plan(&logical))),
                     ExplainMode::Physical => {

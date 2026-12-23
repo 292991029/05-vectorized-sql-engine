@@ -1,0 +1,514 @@
+use crate::error::{EngineError, Result};
+use crate::execution::expr_eval::{eval_expr, scalars_to_vector};
+use crate::execution::hash::{OpenHashIndex, hash_key_vectors};
+use crate::execution::metrics::OperatorMetrics;
+use crate::execution::operators::PhysicalOperator;
+use crate::sql::binder::{AggCall, AggFunc, BoundExpr};
+use crate::storage::Schema;
+use crate::types::{
+    ColumnVector, DataChunk, LogicalType, ScalarValue, VECTOR_SIZE, pow10_i128, rescale_decimal128,
+};
+use std::cmp::Ordering;
+use std::time::Instant;
+
+#[derive(Debug, Clone)]
+pub enum AggState {
+    Count(i64),
+    SumI64 { sum: i128, has_val: bool },
+    SumF64 { sum: f64, has_val: bool },
+    SumDec128 { sum: i128, has_val: bool, scale: u8 },
+    AvgI128 { sum: i128, count: u64, scale: u8 },
+    AvgF64 { sum: f64, count: u64 },
+    Min(Option<ScalarValue>),
+    Max(Option<ScalarValue>),
+}
+
+impl AggState {
+    pub fn init(call: &AggCall) -> Self {
+        let arg_ty = call
+            .arg
+            .as_ref()
+            .map(BoundExpr::data_type)
+            .unwrap_or(LogicalType::Null);
+        match call.func {
+            AggFunc::CountStar | AggFunc::Count => AggState::Count(0),
+            AggFunc::Sum => match arg_ty {
+                LogicalType::Decimal64 { scale, .. } | LogicalType::Decimal128 { scale, .. } => {
+                    AggState::SumDec128 {
+                        sum: 0,
+                        has_val: false,
+                        scale,
+                    }
+                }
+                LogicalType::Float64 => AggState::SumF64 {
+                    sum: 0.0,
+                    has_val: false,
+                },
+                _ => AggState::SumI64 {
+                    sum: 0,
+                    has_val: false,
+                },
+            },
+            AggFunc::Avg => match arg_ty {
+                LogicalType::Decimal64 { scale, .. } | LogicalType::Decimal128 { scale, .. } => {
+                    AggState::AvgI128 {
+                        sum: 0,
+                        count: 0,
+                        scale,
+                    }
+                }
+                _ => AggState::AvgF64 { sum: 0.0, count: 0 },
+            },
+            AggFunc::Min => AggState::Min(None),
+            AggFunc::Max => AggState::Max(None),
+        }
+    }
+
+    pub fn update(&mut self, val: &ScalarValue) -> Result<()> {
+        match self {
+            AggState::Count(c) => {
+                if !val.is_null() {
+                    *c += 1;
+                }
+            }
+            AggState::SumI64 { sum, has_val } => match val {
+                ScalarValue::Null => {}
+                ScalarValue::Int32(v) => {
+                    *sum += i128::from(*v);
+                    *has_val = true;
+                }
+                ScalarValue::Int64(v) => {
+                    *sum += i128::from(*v);
+                    *has_val = true;
+                }
+                other => {
+                    return Err(EngineError::TypeError(format!(
+                        "SUM expected integer, got {}",
+                        other.logical_type()
+                    )));
+                }
+            },
+            AggState::SumF64 { sum, has_val } => match val {
+                ScalarValue::Null => {}
+                ScalarValue::Float64(v) => {
+                    *sum += *v;
+                    *has_val = true;
+                }
+                ScalarValue::Int32(v) => {
+                    *sum += f64::from(*v);
+                    *has_val = true;
+                }
+                ScalarValue::Int64(v) => {
+                    *sum += *v as f64;
+                    *has_val = true;
+                }
+                other => {
+                    return Err(EngineError::TypeError(format!(
+                        "SUM expected float, got {}",
+                        other.logical_type()
+                    )));
+                }
+            },
+            AggState::SumDec128 {
+                sum,
+                has_val,
+                scale,
+            } => match val {
+                ScalarValue::Null => {}
+                ScalarValue::Decimal64 {
+                    value, scale: s, ..
+                } => {
+                    let v = rescale_decimal128(i128::from(*value), *s, *scale)?;
+                    *sum = sum
+                        .checked_add(v)
+                        .ok_or_else(|| EngineError::ExecutionError("SUM decimal128 overflow".to_string()))?;
+                    *has_val = true;
+                }
+                ScalarValue::Decimal128 {
+                    value, scale: s, ..
+                } => {
+                    let v = rescale_decimal128(*value, *s, *scale)?;
+                    *sum = sum
+                        .checked_add(v)
+                        .ok_or_else(|| EngineError::ExecutionError("SUM decimal128 overflow".to_string()))?;
+                    *has_val = true;
+                }
+                other => {
+                    return Err(EngineError::TypeError(format!(
+                        "SUM expected decimal, got {}",
+                        other.logical_type()
+                    )));
+                }
+            },
+            AggState::AvgI128 { sum, count, scale } => match val {
+                ScalarValue::Null => {}
+                ScalarValue::Decimal64 {
+                    value, scale: s, ..
+                } => {
+                    let v = rescale_decimal128(i128::from(*value), *s, *scale)?;
+                    *sum = sum
+                        .checked_add(v)
+                        .ok_or_else(|| EngineError::ExecutionError("AVG decimal128 overflow".to_string()))?;
+                    *count += 1;
+                }
+                ScalarValue::Decimal128 {
+                    value, scale: s, ..
+                } => {
+                    let v = rescale_decimal128(*value, *s, *scale)?;
+                    *sum = sum
+                        .checked_add(v)
+                        .ok_or_else(|| EngineError::ExecutionError("AVG decimal128 overflow".to_string()))?;
+                    *count += 1;
+                }
+                other => {
+                    return Err(EngineError::TypeError(format!(
+                        "AVG expected decimal, got {}",
+                        other.logical_type()
+                    )));
+                }
+            },
+            AggState::AvgF64 { sum, count } => match val {
+                ScalarValue::Null => {}
+                ScalarValue::Int32(v) => {
+                    *sum += f64::from(*v);
+                    *count += 1;
+                }
+                ScalarValue::Int64(v) => {
+                    *sum += *v as f64;
+                    *count += 1;
+                }
+                ScalarValue::Float64(v) => {
+                    *sum += *v;
+                    *count += 1;
+                }
+                other => {
+                    return Err(EngineError::TypeError(format!(
+                        "AVG expected numeric, got {}",
+                        other.logical_type()
+                    )));
+                }
+            },
+            AggState::Min(cur) => {
+                if !val.is_null() {
+                    match cur {
+                        None => *cur = Some(val.clone()),
+                        Some(existing) => {
+                            if val.partial_cmp_values(existing)? == Some(Ordering::Less) {
+                                *cur = Some(val.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            AggState::Max(cur) => {
+                if !val.is_null() {
+                    match cur {
+                        None => *cur = Some(val.clone()),
+                        Some(existing) => {
+                            if val.partial_cmp_values(existing)? == Some(Ordering::Greater) {
+                                *cur = Some(val.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub fn update_count_star(&mut self) {
+        if let AggState::Count(c) = self {
+            *c += 1;
+        }
+    }
+
+    pub fn finalize(&self, return_type: &LogicalType) -> Result<ScalarValue> {
+        match self {
+            AggState::Count(c) => Ok(ScalarValue::Int64(*c)),
+            AggState::SumI64 { sum, has_val } => {
+                if !*has_val {
+                    Ok(ScalarValue::Null)
+                } else {
+                    let v = i64::try_from(*sum).map_err(|_| {
+                        EngineError::ExecutionError("SUM INT64 overflow".to_string())
+                    })?;
+                    Ok(ScalarValue::Int64(v))
+                }
+            }
+            AggState::SumF64 { sum, has_val } => {
+                if !*has_val {
+                    Ok(ScalarValue::Null)
+                } else {
+                    Ok(ScalarValue::Float64(*sum))
+                }
+            }
+            AggState::SumDec128 {
+                sum,
+                has_val,
+                scale,
+            } => {
+                if !*has_val {
+                    Ok(ScalarValue::Null)
+                } else {
+                    let (p, s) = match return_type {
+                        LogicalType::Decimal128 { precision, scale } => (*precision, *scale),
+                        _ => (38, *scale),
+                    };
+                    let val = rescale_decimal128(*sum, *scale, s)?;
+                    Ok(ScalarValue::Decimal128 {
+                        value: val,
+                        precision: p,
+                        scale: s,
+                    })
+                }
+            }
+            AggState::AvgI128 { sum, count, scale } => {
+                if *count == 0 {
+                    Ok(ScalarValue::Null)
+                } else {
+                    let div = (pow10_i128(*scale)? as f64) * (*count as f64);
+                    Ok(ScalarValue::Float64((*sum as f64) / div))
+                }
+            }
+            AggState::AvgF64 { sum, count } => {
+                if *count == 0 {
+                    Ok(ScalarValue::Null)
+                } else {
+                    Ok(ScalarValue::Float64(*sum / (*count as f64)))
+                }
+            }
+            AggState::Min(v) | AggState::Max(v) => Ok(v.clone().unwrap_or(ScalarValue::Null)),
+        }
+    }
+}
+
+pub struct VectorizedHashAggregate {
+    group_by: Vec<BoundExpr>,
+    aggs: Vec<AggCall>,
+    output_schema: Schema,
+    child: Box<dyn PhysicalOperator>,
+    results: Vec<DataChunk>,
+    emit_idx: usize,
+    materialized: bool,
+    metrics: OperatorMetrics,
+}
+
+impl VectorizedHashAggregate {
+    pub fn new(
+        group_by: Vec<BoundExpr>,
+        aggs: Vec<AggCall>,
+        output_schema: Schema,
+        child: Box<dyn PhysicalOperator>,
+    ) -> Self {
+        Self {
+            group_by,
+            aggs,
+            output_schema,
+            child,
+            results: Vec::new(),
+            emit_idx: 0,
+            materialized: false,
+            metrics: OperatorMetrics::default(),
+        }
+    }
+
+    fn compute_all(&mut self) -> Result<()> {
+        if self.group_by.is_empty() {
+            // Fast path: GlobalAggregate (no hash table!)
+            let mut states: Vec<AggState> = self.aggs.iter().map(AggState::init).collect();
+            while let Some(chunk) = self.child.next_chunk()? {
+                let t0 = Instant::now();
+                let len = chunk.len();
+                self.metrics.rows_in += len as u64;
+                let arg_vecs: Vec<Option<ColumnVector>> = self
+                    .aggs
+                    .iter()
+                    .map(|a| a.arg.as_ref().map(|e| eval_expr(e, &chunk)).transpose())
+                    .collect::<Result<Vec<_>>>()?;
+
+                for (ai, state) in states.iter_mut().enumerate() {
+                    if self.aggs[ai].func == AggFunc::CountStar {
+                        if let AggState::Count(c) = state {
+                            *c += len as i64;
+                        }
+                    } else if let Some(ref vec) = arg_vecs[ai] {
+                        for row in 0..len {
+                            state.update(&vec.value_at(row))?;
+                        }
+                    }
+                }
+                self.metrics.elapsed_ns += t0.elapsed().as_nanos() as u64;
+            }
+
+            let t0 = Instant::now();
+            let mut cols = Vec::with_capacity(self.aggs.len());
+            for (ai, state) in states.iter().enumerate() {
+                let ret_ty = &self.output_schema.columns[ai].data_type;
+                let val = state.finalize(ret_ty)?;
+                cols.push(scalars_to_vector(vec![val], ret_ty)?);
+            }
+            let chunk = DataChunk::new(cols, 1)?;
+            self.metrics.elapsed_ns += t0.elapsed().as_nanos() as u64;
+            self.metrics.rows_out = 1;
+            self.metrics.batches_out = 1;
+            self.results = vec![chunk];
+            return Ok(());
+        }
+
+        // Grouped path using open-addressing hash table with 16-bit salt filtering.
+        let num_groups_cols = self.group_by.len();
+        let num_aggs = self.aggs.len();
+        let mut table = OpenHashIndex::with_capacity(128);
+        let mut group_hashes: Vec<u64> = Vec::new();
+        let mut group_keys: Vec<Vec<ScalarValue>> = Vec::new();
+        let mut group_states: Vec<Vec<AggState>> = Vec::new();
+        let mut batch_hashes: Vec<u64> = Vec::new();
+
+        while let Some(chunk) = self.child.next_chunk()? {
+            let t0 = Instant::now();
+            let len = chunk.len();
+            self.metrics.rows_in += len as u64;
+
+            let key_vecs: Vec<ColumnVector> = self
+                .group_by
+                .iter()
+                .map(|e| eval_expr(e, &chunk))
+                .collect::<Result<Vec<_>>>()?;
+            let arg_vecs: Vec<Option<ColumnVector>> = self
+                .aggs
+                .iter()
+                .map(|a| a.arg.as_ref().map(|e| eval_expr(e, &chunk)).transpose())
+                .collect::<Result<Vec<_>>>()?;
+
+            hash_key_vectors(&key_vecs, len, &mut batch_hashes);
+
+            for (row, &h) in batch_hashes.iter().enumerate().take(len) {
+                let row_keys: Vec<ScalarValue> =
+                    key_vecs.iter().map(|kv| kv.value_at(row)).collect();
+                let next_id = group_keys.len() as u32;
+                let (gid, is_new) = table.find_or_insert(h, next_id, &group_hashes, |entry_id| {
+                    keys_equal_for_group(&group_keys[entry_id as usize], &row_keys)
+                });
+                if is_new {
+                    group_hashes.push(h);
+                    group_keys.push(row_keys);
+                    group_states.push(self.aggs.iter().map(AggState::init).collect());
+                }
+
+                let states = &mut group_states[gid as usize];
+                for ai in 0..num_aggs {
+                    if self.aggs[ai].func == AggFunc::CountStar {
+                        states[ai].update_count_star();
+                    } else if let Some(ref vec) = arg_vecs[ai] {
+                        states[ai].update(&vec.value_at(row))?;
+                    }
+                }
+            }
+            self.metrics.elapsed_ns += t0.elapsed().as_nanos() as u64;
+        }
+
+        // Pack groups into DataChunks of VECTOR_SIZE.
+        let t0 = Instant::now();
+        let total_groups = group_keys.len();
+        let mut start = 0usize;
+        while start < total_groups {
+            let end = (start + VECTOR_SIZE).min(total_groups);
+            let batch_len = end - start;
+            let mut cols = Vec::with_capacity(num_groups_cols + num_aggs);
+
+            for ci in 0..num_groups_cols {
+                let ty = &self.output_schema.columns[ci].data_type;
+                let vals: Vec<ScalarValue> = (start..end).map(|g| group_keys[g][ci].clone()).collect();
+                cols.push(scalars_to_vector(vals, ty)?);
+            }
+            for ai in 0..num_aggs {
+                let ty = &self.output_schema.columns[num_groups_cols + ai].data_type;
+                let mut vals = Vec::with_capacity(batch_len);
+                for states in group_states.iter().take(end).skip(start) {
+                    vals.push(states[ai].finalize(ty)?);
+                }
+                cols.push(scalars_to_vector(vals, ty)?);
+            }
+
+            let chunk = DataChunk::new(cols, batch_len)?;
+            self.metrics.rows_out += chunk.len() as u64;
+            self.metrics.batches_out += 1;
+            self.results.push(chunk);
+            start = end;
+        }
+        self.metrics.elapsed_ns += t0.elapsed().as_nanos() as u64;
+        Ok(())
+    }
+}
+
+/// SQL `GROUP BY` equality treats `NULL == NULL` as equal.
+pub fn keys_equal_for_group(a: &[ScalarValue], b: &[ScalarValue]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for (x, y) in a.iter().zip(b.iter()) {
+        if x.is_null() && y.is_null() {
+            continue;
+        }
+        if x.is_null() || y.is_null() {
+            return false;
+        }
+        if !matches!(x.partial_cmp_values(y), Ok(Some(Ordering::Equal))) {
+            return false;
+        }
+    }
+    true
+}
+
+impl PhysicalOperator for VectorizedHashAggregate {
+    fn name(&self) -> &str {
+        if self.group_by.is_empty() {
+            "GlobalAggregate"
+        } else {
+            "HashAggregate"
+        }
+    }
+
+    fn detail(&self) -> String {
+        let agg_names: Vec<String> = self.aggs.iter().map(|a| a.display_name()).collect();
+        format!(
+            "group_by={}, aggs=[{}]",
+            self.group_by.len(),
+            agg_names.join(", ")
+        )
+    }
+
+    fn schema(&self) -> &Schema {
+        &self.output_schema
+    }
+
+    fn open(&mut self) -> Result<()> {
+        self.results.clear();
+        self.emit_idx = 0;
+        self.materialized = false;
+        self.metrics = OperatorMetrics::default();
+        self.child.open()
+    }
+
+    fn next_chunk(&mut self) -> Result<Option<DataChunk>> {
+        if !self.materialized {
+            self.compute_all()?;
+            self.materialized = true;
+        }
+        if self.emit_idx >= self.results.len() {
+            return Ok(None);
+        }
+        let chunk = self.results[self.emit_idx].clone();
+        self.emit_idx += 1;
+        Ok(Some(chunk))
+    }
+
+    fn metrics(&self) -> OperatorMetrics {
+        self.metrics.clone()
+    }
+
+    fn children(&self) -> Vec<&dyn PhysicalOperator> {
+        vec![self.child.as_ref()]
+    }
+}

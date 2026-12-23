@@ -3,7 +3,7 @@ use crate::sql::ast::{BinaryOp, UnaryOp};
 use crate::sql::binder::BoundExpr;
 use crate::types::{
     ColumnVector, DataChunk, FlatData, LogicalType, ScalarValue, StringBuffer, ValidityMask,
-    date32_add_interval, date32_sub_interval, pow10_i128, rescale_decimal,
+    date32_add_interval, date32_sub_interval, pow10_i128, rescale_decimal, rescale_decimal128,
 };
 use std::cmp::Ordering;
 
@@ -248,7 +248,7 @@ fn eval_unary(
     scalars_to_vector(scalars, out_type)
 }
 
-fn eval_unary_scalar(op: UnaryOp, v: &ScalarValue) -> Result<ScalarValue> {
+pub fn eval_unary_scalar(op: UnaryOp, v: &ScalarValue) -> Result<ScalarValue> {
     if v.is_null() {
         return Ok(ScalarValue::Null);
     }
@@ -264,14 +264,7 @@ fn eval_unary_scalar(op: UnaryOp, v: &ScalarValue) -> Result<ScalarValue> {
             .map(ScalarValue::Int64)
             .ok_or_else(|| EngineError::ExecutionError("INT64 negation overflow".to_string())),
         (UnaryOp::Neg, ScalarValue::Float64(x)) => Ok(ScalarValue::Float64(-x)),
-        (
-            UnaryOp::Neg,
-            ScalarValue::Decimal64 {
-                value,
-                precision,
-                scale,
-            },
-        ) => value
+        (UnaryOp::Neg, ScalarValue::Decimal64 { value, precision, scale }) => value
             .checked_neg()
             .map(|neg| ScalarValue::Decimal64 {
                 value: neg,
@@ -279,6 +272,14 @@ fn eval_unary_scalar(op: UnaryOp, v: &ScalarValue) -> Result<ScalarValue> {
                 scale: *scale,
             })
             .ok_or_else(|| EngineError::ExecutionError("DECIMAL negation overflow".to_string())),
+        (UnaryOp::Neg, ScalarValue::Decimal128 { value, precision, scale }) => value
+            .checked_neg()
+            .map(|neg| ScalarValue::Decimal128 {
+                value: neg,
+                precision: *precision,
+                scale: *scale,
+            })
+            .ok_or_else(|| EngineError::ExecutionError("DECIMAL128 negation overflow".to_string())),
         (UnaryOp::Neg, ScalarValue::Interval(iv)) => Ok(ScalarValue::Interval(iv.negated()?)),
         _ => Err(EngineError::TypeError(format!(
             "invalid unary op {op:?} on {}",
@@ -347,7 +348,7 @@ fn eval_binary(
     scalars_to_vector(scalars, out_type)
 }
 
-fn eval_binary_scalar(
+pub fn eval_binary_scalar(
     l: &ScalarValue,
     op: BinaryOp,
     r: &ScalarValue,
@@ -421,6 +422,41 @@ fn eval_binary_scalar(
             (
                 ScalarValue::Decimal64 { value: v1, scale: s1, .. },
                 ScalarValue::Decimal64 { value: v2, scale: s2, .. },
+                LogicalType::Decimal128 { precision: op_p, scale: op_s },
+            ) => {
+                let prod = i128::from(*v1)
+                    .checked_mul(i128::from(*v2))
+                    .ok_or_else(|| EngineError::ExecutionError("decimal mul overflow".to_string()))?;
+                let adjusted = rescale_decimal128(prod, s1.saturating_add(*s2), *op_s)?;
+                return Ok(ScalarValue::Decimal128 {
+                    value: adjusted,
+                    precision: *op_p,
+                    scale: *op_s,
+                });
+            }
+            (
+                ScalarValue::Decimal128 { value: v1, scale: s1, .. },
+                ScalarValue::Decimal64 { value: v2, scale: s2, .. },
+                LogicalType::Decimal128 { precision: op_p, scale: op_s },
+            )
+            | (
+                ScalarValue::Decimal64 { value: v2, scale: s2, .. },
+                ScalarValue::Decimal128 { value: v1, scale: s1, .. },
+                LogicalType::Decimal128 { precision: op_p, scale: op_s },
+            ) => {
+                let prod = (*v1)
+                    .checked_mul(i128::from(*v2))
+                    .ok_or_else(|| EngineError::ExecutionError("decimal128 mul overflow".to_string()))?;
+                let adjusted = rescale_decimal128(prod, s1.saturating_add(*s2), *op_s)?;
+                return Ok(ScalarValue::Decimal128 {
+                    value: adjusted,
+                    precision: *op_p,
+                    scale: *op_s,
+                });
+            }
+            (
+                ScalarValue::Decimal64 { value: v1, scale: s1, .. },
+                ScalarValue::Decimal64 { value: v2, scale: s2, .. },
                 LogicalType::Decimal64 { precision: op_p, scale: op_s },
             ) => {
                 let prod = i128::from(*v1)
@@ -475,6 +511,50 @@ fn eval_binary_scalar(
         (ScalarValue::Int32(a), ScalarValue::Int32(b)) => int32_arith(*a, *b, op),
         (ScalarValue::Int64(a), ScalarValue::Int64(b)) => int64_arith(*a, *b, op),
         (ScalarValue::Float64(a), ScalarValue::Float64(b)) => float64_arith(*a, *b, op),
+        (
+            ScalarValue::Decimal128 { value: v1, scale: s1, .. },
+            ScalarValue::Decimal128 { value: v2, scale: s2, .. },
+        ) => {
+            let (tp, ts) = match out_type {
+                LogicalType::Decimal128 { precision, scale } => (*precision, *scale),
+                _ => (38, (*s1).max(*s2)),
+            };
+            let a = rescale_decimal128(*v1, *s1, ts)?;
+            let b = rescale_decimal128(*v2, *s2, ts)?;
+            let res = match op {
+                BinaryOp::Add => a.checked_add(b),
+                BinaryOp::Sub => a.checked_sub(b),
+                BinaryOp::Mul => {
+                    let prod = a.checked_mul(b).ok_or_else(|| {
+                        EngineError::ExecutionError("decimal128 mul overflow".to_string())
+                    })?;
+                    return Ok(ScalarValue::Decimal128 {
+                        value: rescale_decimal128(prod, ts.saturating_add(ts), ts)?,
+                        precision: tp,
+                        scale: ts,
+                    });
+                }
+                BinaryOp::Div => {
+                    if b == 0 {
+                        return Err(EngineError::ExecutionError("division by zero".to_string()));
+                    }
+                    a.checked_mul(pow10_i128(ts)?).and_then(|num| num.checked_div(b))
+                }
+                BinaryOp::Mod => {
+                    if b == 0 {
+                        return Err(EngineError::ExecutionError("modulo by zero".to_string()));
+                    }
+                    a.checked_rem(b)
+                }
+                _ => None,
+            }
+            .ok_or_else(|| EngineError::ExecutionError("decimal128 arithmetic overflow".to_string()))?;
+            Ok(ScalarValue::Decimal128 {
+                value: res,
+                precision: tp,
+                scale: ts,
+            })
+        }
         (
             ScalarValue::Decimal64 { value: v1, scale: s1, .. },
             ScalarValue::Decimal64 { value: v2, scale: s2, .. },
@@ -687,6 +767,30 @@ pub fn scalars_to_vector(values: Vec<ScalarValue>, logical_type: &LogicalType) -
                 }
             }
             FlatData::Decimal64(v)
+        }
+        LogicalType::Decimal128 { scale: target_s, .. } => {
+            let mut v = Vec::with_capacity(len);
+            for (i, s) in values.into_iter().enumerate() {
+                match s {
+                    ScalarValue::Decimal128 { value, scale, .. } => {
+                        v.push(rescale_decimal128(value, scale, *target_s)?);
+                    }
+                    ScalarValue::Decimal64 { value, scale, .. } => {
+                        v.push(rescale_decimal128(i128::from(value), scale, *target_s)?);
+                    }
+                    ScalarValue::Null => {
+                        v.push(0);
+                        validity.set_null(i);
+                    }
+                    other => {
+                        return Err(EngineError::TypeError(format!(
+                            "expected DECIMAL128, got {}",
+                            other.logical_type()
+                        )));
+                    }
+                }
+            }
+            FlatData::Decimal128(v)
         }
         LogicalType::Date32 => {
             let mut v = Vec::with_capacity(len);

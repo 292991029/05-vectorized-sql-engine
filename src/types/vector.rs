@@ -73,6 +73,7 @@ pub enum FlatData {
     Int64(Vec<i64>),
     Float64(Vec<f64>),
     Decimal64(Vec<i64>),
+    Decimal128(Vec<i128>),
     Date32(Vec<i32>),
     Interval(Vec<IntervalValue>),
     Utf8(StringBuffer),
@@ -87,6 +88,7 @@ impl FlatData {
             FlatData::Int64(v) => v.len(),
             FlatData::Float64(v) => v.len(),
             FlatData::Decimal64(v) => v.len(),
+            FlatData::Decimal128(v) => v.len(),
             FlatData::Date32(v) => v.len(),
             FlatData::Interval(v) => v.len(),
             FlatData::Utf8(b) => b.len(),
@@ -196,6 +198,19 @@ impl ColumnVector {
                         };
                         v.get(row)
                             .map(|&x| ScalarValue::Decimal64 {
+                                value: x,
+                                precision,
+                                scale,
+                            })
+                            .unwrap_or(ScalarValue::Null)
+                    }
+                    FlatData::Decimal128(v) => {
+                        let (precision, scale) = match logical_type {
+                            LogicalType::Decimal128 { precision, scale } => (*precision, *scale),
+                            _ => (38, 0),
+                        };
+                        v.get(row)
+                            .map(|&x| ScalarValue::Decimal128 {
                                 value: x,
                                 precision,
                                 scale,

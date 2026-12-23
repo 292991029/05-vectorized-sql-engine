@@ -1,6 +1,7 @@
 use crate::error::{EngineError, Result};
 use crate::types::logical_type::{
-    LogicalType, format_decimal, parse_decimal_str, pow10_i128, rescale_decimal,
+    LogicalType, format_decimal, format_decimal128, parse_decimal_str, pow10_i128, rescale_decimal,
+    rescale_decimal128,
 };
 use crate::types::temporal::{IntervalValue, format_date32, parse_date32};
 use std::cmp::Ordering;
@@ -15,6 +16,11 @@ pub enum ScalarValue {
     Float64(f64),
     Decimal64 {
         value: i64,
+        precision: u8,
+        scale: u8,
+    },
+    Decimal128 {
+        value: i128,
         precision: u8,
         scale: u8,
     },
@@ -53,6 +59,64 @@ impl PartialEq for ScalarValue {
                     }
                 }
             }
+            (
+                ScalarValue::Decimal128 {
+                    value: v1,
+                    scale: s1,
+                    ..
+                },
+                ScalarValue::Decimal128 {
+                    value: v2,
+                    scale: s2,
+                    ..
+                },
+            ) => {
+                if s1 == s2 {
+                    v1 == v2
+                } else {
+                    let max_s = (*s1).max(*s2);
+                    match (
+                        rescale_decimal128(*v1, *s1, max_s),
+                        rescale_decimal128(*v2, *s2, max_s),
+                    ) {
+                        (Ok(a), Ok(b)) => a == b,
+                        _ => false,
+                    }
+                }
+            }
+            (
+                ScalarValue::Decimal64 {
+                    value: v1,
+                    scale: s1,
+                    ..
+                },
+                ScalarValue::Decimal128 {
+                    value: v2,
+                    scale: s2,
+                    ..
+                },
+            )
+            | (
+                ScalarValue::Decimal128 {
+                    value: v2,
+                    scale: s2,
+                    ..
+                },
+                ScalarValue::Decimal64 {
+                    value: v1,
+                    scale: s1,
+                    ..
+                },
+            ) => {
+                let max_s = (*s1).max(*s2);
+                match (
+                    rescale_decimal128(i128::from(*v1), *s1, max_s),
+                    rescale_decimal128(*v2, *s2, max_s),
+                ) {
+                    (Ok(a), Ok(b)) => a == b,
+                    _ => false,
+                }
+            }
             (ScalarValue::Date32(a), ScalarValue::Date32(b)) => a == b,
             (ScalarValue::Interval(a), ScalarValue::Interval(b)) => a == b,
             (ScalarValue::Utf8(a), ScalarValue::Utf8(b)) => a == b,
@@ -79,6 +143,12 @@ impl ScalarValue {
                 precision: *precision,
                 scale: *scale,
             },
+            ScalarValue::Decimal128 {
+                precision, scale, ..
+            } => LogicalType::Decimal128 {
+                precision: *precision,
+                scale: *scale,
+            },
             ScalarValue::Date32(_) => LogicalType::Date32,
             ScalarValue::Interval(_) => LogicalType::Interval,
             ScalarValue::Utf8(_) => LogicalType::Utf8,
@@ -99,6 +169,7 @@ impl ScalarValue {
                 }
             }
             ScalarValue::Decimal64 { value, scale, .. } => format_decimal(*value, *scale),
+            ScalarValue::Decimal128 { value, scale, .. } => format_decimal128(*value, *scale),
             ScalarValue::Date32(d) => format_date32(*d),
             ScalarValue::Interval(iv) => format!("{} months {} days", iv.months, iv.days),
             ScalarValue::Utf8(s) => s.clone(),
@@ -167,6 +238,83 @@ impl ScalarValue {
                 LogicalType::Int64,
             ) => {
                 let i = rescale_decimal(*value, *scale, 0)?;
+                Ok(ScalarValue::Int64(i))
+            }
+            (
+                ScalarValue::Decimal64 { value, scale: fs, .. },
+                LogicalType::Decimal128 { precision, scale: ts },
+            ) => {
+                let scaled = rescale_decimal128(i128::from(*value), *fs, *ts)?;
+                Ok(ScalarValue::Decimal128 {
+                    value: scaled,
+                    precision: *precision,
+                    scale: *ts,
+                })
+            }
+            (
+                ScalarValue::Decimal128 { value, scale: fs, .. },
+                LogicalType::Decimal128 { precision, scale: ts },
+            ) => {
+                let scaled = rescale_decimal128(*value, *fs, *ts)?;
+                Ok(ScalarValue::Decimal128 {
+                    value: scaled,
+                    precision: *precision,
+                    scale: *ts,
+                })
+            }
+            (
+                ScalarValue::Decimal128 { value, scale: fs, .. },
+                LogicalType::Decimal64 { precision, scale: ts },
+            ) => {
+                let scaled = rescale_decimal128(*value, *fs, *ts)?;
+                let v = i64::try_from(scaled).map_err(|_| {
+                    EngineError::TypeError(format!(
+                        "decimal128 value overflows DECIMAL({precision},{ts})"
+                    ))
+                })?;
+                Ok(ScalarValue::Decimal64 {
+                    value: v,
+                    precision: *precision,
+                    scale: *ts,
+                })
+            }
+            (
+                ScalarValue::Int32(v),
+                LogicalType::Decimal128 { precision, scale },
+            ) => {
+                let scaled = rescale_decimal128(i128::from(*v), 0, *scale)?;
+                Ok(ScalarValue::Decimal128 {
+                    value: scaled,
+                    precision: *precision,
+                    scale: *scale,
+                })
+            }
+            (
+                ScalarValue::Int64(v),
+                LogicalType::Decimal128 { precision, scale },
+            ) => {
+                let scaled = rescale_decimal128(i128::from(*v), 0, *scale)?;
+                Ok(ScalarValue::Decimal128 {
+                    value: scaled,
+                    precision: *precision,
+                    scale: *scale,
+                })
+            }
+            (
+                ScalarValue::Decimal128 { value, scale, .. },
+                LogicalType::Float64,
+            ) => {
+                let div = pow10_i128(*scale)? as f64;
+                Ok(ScalarValue::Float64((*value as f64) / div))
+            }
+            (
+                ScalarValue::Decimal128 { value, scale, .. },
+                LogicalType::Int64,
+            ) => {
+                let scaled = rescale_decimal128(*value, *scale, 0)?;
+                let i = i64::try_from(scaled).map_err(|_| {
+                    EngineError::TypeError("decimal128 overflows INT64".to_string())
+                })?;
                 Ok(ScalarValue::Int64(i))
             }
             (ScalarValue::Float64(v), LogicalType::Int64) => Ok(ScalarValue::Int64(*v as i64)),
@@ -247,6 +395,27 @@ impl ScalarValue {
             (ScalarValue::Float64(a), ScalarValue::Float64(b)) => Ok(a.partial_cmp(b)),
             (ScalarValue::Date32(a), ScalarValue::Date32(b)) => Ok(a.partial_cmp(b)),
             (ScalarValue::Utf8(a), ScalarValue::Utf8(b)) => Ok(a.partial_cmp(b)),
+            (
+                ScalarValue::Decimal128 {
+                    value: v1,
+                    scale: s1,
+                    ..
+                },
+                ScalarValue::Decimal128 {
+                    value: v2,
+                    scale: s2,
+                    ..
+                },
+            ) => {
+                if s1 == s2 {
+                    Ok(v1.partial_cmp(v2))
+                } else {
+                    let max_s = (*s1).max(*s2);
+                    let a = rescale_decimal128(*v1, *s1, max_s)?;
+                    let b = rescale_decimal128(*v2, *s2, max_s)?;
+                    Ok(a.partial_cmp(&b))
+                }
+            }
             (
                 ScalarValue::Decimal64 {
                     value: v1,

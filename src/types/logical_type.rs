@@ -14,6 +14,8 @@ pub enum LogicalType {
     Float64,
     /// Fixed-point decimal stored as scaled `i64`. Supports precision <= 18.
     Decimal64 { precision: u8, scale: u8 },
+    /// High-precision fixed-point decimal stored as scaled `i128` (used for overflow-proof SUM/products).
+    Decimal128 { precision: u8, scale: u8 },
     /// Signed days since 1970-01-01 stored as `i32`.
     Date32,
     /// Calendar-aware interval (`months: i32`, `days: i32`).
@@ -32,6 +34,7 @@ impl LogicalType {
                 | LogicalType::Int64
                 | LogicalType::Float64
                 | LogicalType::Decimal64 { .. }
+                | LogicalType::Decimal128 { .. }
         )
     }
 
@@ -89,6 +92,60 @@ impl LogicalType {
                 })
             }
             (Decimal64 { .. }, Float64) | (Float64, Decimal64 { .. }) => Ok(Float64),
+            (Decimal128 { precision, scale }, Int32) | (Int32, Decimal128 { precision, scale }) => {
+                let p = (*precision).max(10 + *scale).min(38);
+                Ok(Decimal128 {
+                    precision: p,
+                    scale: *scale,
+                })
+            }
+            (Decimal128 { precision, scale }, Int64) | (Int64, Decimal128 { precision, scale }) => {
+                let p = (*precision).max(19 + *scale).min(38);
+                Ok(Decimal128 {
+                    precision: p,
+                    scale: *scale,
+                })
+            }
+            (
+                Decimal128 {
+                    precision: p1,
+                    scale: s1,
+                },
+                Decimal64 {
+                    precision: p2,
+                    scale: s2,
+                },
+            )
+            | (
+                Decimal64 {
+                    precision: p2,
+                    scale: s2,
+                },
+                Decimal128 {
+                    precision: p1,
+                    scale: s1,
+                },
+            )
+            | (
+                Decimal128 {
+                    precision: p1,
+                    scale: s1,
+                },
+                Decimal128 {
+                    precision: p2,
+                    scale: s2,
+                },
+            ) => {
+                let s = (*s1).max(*s2);
+                let int1 = p1.saturating_sub(*s1);
+                let int2 = p2.saturating_sub(*s2);
+                let p = int1.max(int2).saturating_add(s).min(38);
+                Ok(Decimal128 {
+                    precision: p,
+                    scale: s,
+                })
+            }
+            (Decimal128 { .. }, Float64) | (Float64, Decimal128 { .. }) => Ok(Float64),
 
             _ => Err(EngineError::TypeError(format!(
                 "no common supertype between {self} and {other}"
@@ -104,7 +161,8 @@ impl fmt::Display for LogicalType {
             LogicalType::Int32 => write!(f, "INT32"),
             LogicalType::Int64 => write!(f, "INT64"),
             LogicalType::Float64 => write!(f, "FLOAT64"),
-            LogicalType::Decimal64 { precision, scale } => {
+            LogicalType::Decimal64 { precision, scale }
+            | LogicalType::Decimal128 { precision, scale } => {
                 write!(f, "DECIMAL({precision},{scale})")
             }
             LogicalType::Date32 => write!(f, "DATE"),
@@ -245,6 +303,31 @@ pub fn rescale_decimal(val: i64, from_scale: u8, to_scale: u8) -> Result<i64> {
     }
 }
 
+/// Rescales a `Decimal128` value from `from_scale` to `to_scale` with overflow detection.
+/// Downscaling uses round-half-away-from-zero.
+pub fn rescale_decimal128(val: i128, from_scale: u8, to_scale: u8) -> Result<i128> {
+    if from_scale == to_scale {
+        return Ok(val);
+    }
+    if to_scale > from_scale {
+        let factor = pow10_i128(to_scale - from_scale)?;
+        val.checked_mul(factor).ok_or_else(|| {
+            EngineError::ExecutionError(format!(
+                "decimal128 overflow rescaling {val} from scale {from_scale} to {to_scale}"
+            ))
+        })
+    } else {
+        let factor = pow10_i128(from_scale - to_scale)?;
+        let q = val / factor;
+        let r = val % factor;
+        if r.abs() * 2 >= factor {
+            if val >= 0 { Ok(q + 1) } else { Ok(q - 1) }
+        } else {
+            Ok(q)
+        }
+    }
+}
+
 /// Formats a `Decimal64` value with exact fractional zero-padding.
 pub fn format_decimal(val: i64, scale: u8) -> String {
     format_decimal128(i128::from(val), scale)
@@ -292,6 +375,16 @@ mod tests {
         assert_eq!(rescale_decimal(1235, 2, 1).unwrap(), 124);
         assert_eq!(rescale_decimal(-1235, 2, 1).unwrap(), -124);
         assert!(rescale_decimal(i64::MAX, 0, 2).is_err());
+    }
+
+    #[test]
+    fn test_decimal128_exceeds_i64_max() {
+        let big = i128::from(i64::MAX) * 100 + 12345;
+        assert_eq!(format_decimal128(big, 2), "9223372036854775930.45");
+        let scaled = rescale_decimal128(big, 2, 4).unwrap();
+        assert_eq!(format_decimal128(scaled, 4), "9223372036854775930.4500");
+        let back = rescale_decimal128(scaled, 4, 2).unwrap();
+        assert_eq!(back, big);
     }
 
     #[test]

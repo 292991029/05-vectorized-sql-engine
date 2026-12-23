@@ -9,7 +9,7 @@ pub mod vector;
 pub use chunk::DataChunk;
 pub use logical_type::{
     LogicalType, VECTOR_SIZE, format_decimal, format_decimal128, parse_decimal_str, pow10_i128,
-    rescale_decimal,
+    rescale_decimal, rescale_decimal128,
 };
 pub use scalar::ScalarValue;
 pub use selection::SelectionVector;

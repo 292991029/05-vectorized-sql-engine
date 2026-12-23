@@ -58,6 +58,11 @@ impl DataChunk {
                     crate::types::vector::FlatData::Decimal64(Vec::new()),
                     crate::types::validity::ValidityMask::all_valid(),
                 ),
+                LogicalType::Decimal128 { .. } => ColumnVector::flat(
+                    t.clone(),
+                    crate::types::vector::FlatData::Decimal128(Vec::new()),
+                    crate::types::validity::ValidityMask::all_valid(),
+                ),
                 LogicalType::Date32 => ColumnVector::flat(
                     t.clone(),
                     crate::types::vector::FlatData::Date32(Vec::new()),
