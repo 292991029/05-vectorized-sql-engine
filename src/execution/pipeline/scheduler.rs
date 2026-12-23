@@ -7,6 +7,7 @@ use crate::execution::operators::PhysicalOperator;
 use crate::planner::explain::format_bound_expr;
 use crate::planner::logical_plan::LogicalPlan;
 use crate::planner::optimizer::split_conjunction;
+use crate::profile::Profile;
 use crate::sql::binder::{AggCall, AggFunc, BoundExpr, SortKey};
 use crate::sql::catalog::TableSource;
 use crate::storage::{ParquetTableSource, Schema, TableFilter};
@@ -79,12 +80,20 @@ pub fn execute_parallel_parquet_pipeline(
     plan: &LogicalPlan,
     num_threads: usize,
 ) -> Result<Option<(Schema, Vec<DataChunk>, String)>> {
+    run_parallel(plan, num_threads, None)
+}
+
+pub(crate) fn run_parallel(
+    plan: &LogicalPlan,
+    num_threads: usize,
+    trace: Option<&mut Profile>,
+) -> Result<Option<(Schema, Vec<DataChunk>, String)>> {
     if num_threads <= 1 {
         return Ok(None);
     }
 
     if let Some(spec) = extract_parallel_agg_spec(plan) {
-        return execute_parallel_agg(spec, num_threads);
+        return execute_parallel_agg(spec, num_threads, trace);
     }
 
     Ok(None)
@@ -203,6 +212,8 @@ fn extract_parallel_agg_spec<'a>(plan: &'a LogicalPlan) -> Option<ParallelAggSpe
 }
 
 struct WorkerAggOutput {
+    // Scan, filter and local aggregation, measured separately per worker.
+    times: [u64; 3],
     global_states: Vec<AggState>,
     group_hashes: Vec<u64>,
     group_keys: Vec<Vec<ScalarValue>>,
@@ -212,6 +223,7 @@ struct WorkerAggOutput {
 fn execute_parallel_agg(
     spec: ParallelAggSpec<'_>,
     num_threads: usize,
+    trace: Option<&mut Profile>,
 ) -> Result<Option<(Schema, Vec<DataChunk>, String)>> {
     let t_start = Instant::now();
     let coord = ParquetMorselCoordinator::new(
@@ -234,6 +246,9 @@ fn execute_parallel_agg(
 
     let total_scanned = AtomicU64::new(0);
     let total_filtered = AtomicU64::new(0);
+    let profiling = trace.is_some();
+    let clock = || profiling.then(Instant::now);
+    let elapsed = |t: Option<Instant>| t.map_or(0, |t| t.elapsed().as_nanos() as u64);
 
     let worker_results: Vec<Result<WorkerAggOutput>> = std::thread::scope(|s| {
         let mut handles = Vec::with_capacity(workers);
@@ -246,6 +261,7 @@ fn execute_parallel_agg(
             let filtered_ref = &total_filtered;
 
             handles.push(s.spawn(move || -> Result<WorkerAggOutput> {
+                let mut times = [0_u64; 3];
                 let mut rows_scanned = 0_u64;
                 let mut rows_after_filter = 0_u64;
                 let mut global_states: Vec<AggState> = if is_global {
@@ -260,19 +276,31 @@ fn execute_parallel_agg(
                 let mut batch_hashes = Vec::new();
 
                 while let Some(rg_idx) = coord_ref.claim_next_row_group() {
+                    let start = clock();
                     let mut reader = coord_ref
                         .source
                         .scan_row_groups(coord_ref.projection.clone(), vec![rg_idx])?;
-                    while let Some(mut chunk) = reader.next_chunk()? {
+                    times[0] += elapsed(start);
+                    loop {
+                        let start = clock();
+                        let batch = reader.next_chunk()?;
+                        times[0] += elapsed(start);
+                        let Some(mut chunk) = batch else { break };
                         let in_len = chunk.len();
                         rows_scanned += in_len as u64;
 
-                        if !conj_ref.is_empty() && !apply_filter_to_chunk(conj_ref, &mut chunk)? {
-                            continue;
+                        if !conj_ref.is_empty() {
+                            let start = clock();
+                            let matched = apply_filter_to_chunk(conj_ref, &mut chunk)?;
+                            times[1] += elapsed(start);
+                            if !matched {
+                                continue;
+                            }
                         }
                         let len = chunk.len();
                         rows_after_filter += len as u64;
 
+                        let start = clock();
                         if is_global {
                             update_global_states(&mut global_states, aggs_ref, &chunk)?;
                         } else {
@@ -311,12 +339,14 @@ fn execute_parallel_agg(
                                 }
                             }
                         }
+                        times[2] += elapsed(start);
                     }
                 }
 
                 scanned_ref.fetch_add(rows_scanned, AtomicOrdering::Relaxed);
                 filtered_ref.fetch_add(rows_after_filter, AtomicOrdering::Relaxed);
                 Ok(WorkerAggOutput {
+                    times,
                     global_states,
                     group_hashes,
                     group_keys,
@@ -338,6 +368,13 @@ fn execute_parallel_agg(
     });
 
     // Merge worker local states lock-free on coordinator thread.
+    let mut times = [0_u64; 3];
+    for worker in worker_results.iter().flatten() {
+        for (sum, t) in times.iter_mut().zip(worker.times) {
+            *sum += t;
+        }
+    }
+    let merge_start = clock();
     let mut agg_chunks: Vec<DataChunk> = Vec::new();
     let agg_out_rows: u64;
 
@@ -413,10 +450,14 @@ fn execute_parallel_agg(
     }
 
     // Apply optional HAVING, Projection, Sort/TopN/Limit sequentially on small aggregated output.
+    times[2] += elapsed(merge_start);
+    let mut final_ops = Vec::new();
+    let final_start = clock();
     let mut cur_schema = spec.agg_schema.clone();
     let mut cur_chunks = agg_chunks;
 
     if let Some(having_pred) = spec.having {
+        if profiling { final_ops.push("Having"); }
         let mut h_conj = Vec::new();
         split_conjunction(having_pred, &mut h_conj);
         let mut next = Vec::new();
@@ -429,6 +470,7 @@ fn execute_parallel_agg(
     }
 
     if let Some((exprs, proj_schema)) = spec.final_proj {
+        if profiling { final_ops.push("Project"); }
         let mut next = Vec::with_capacity(cur_chunks.len());
         for c in &cur_chunks {
             let mut cols = Vec::with_capacity(exprs.len());
@@ -442,6 +484,7 @@ fn execute_parallel_agg(
     }
 
     if let Some((ob, lim, off)) = spec.topn {
+        if profiling { final_ops.push("TopN"); }
         let mut sort_op = crate::execution::operators::topn::TopNOperator::new(
             ob,
             lim,
@@ -456,6 +499,7 @@ fn execute_parallel_agg(
         cur_chunks = out;
     } else {
         if let Some(ob) = spec.order_by {
+            if profiling { final_ops.push("Sort"); }
             let mut sort_op = crate::execution::operators::sort::SortOperator::new(
                 ob,
                 Box::new(MemSourceOp::new(cur_schema.clone(), cur_chunks)),
@@ -468,6 +512,7 @@ fn execute_parallel_agg(
             cur_chunks = out;
         }
         if let Some((lim, off)) = spec.limit {
+            if profiling { final_ops.push("Limit"); }
             let mut lim_op = crate::execution::operators::limit::LimitOperator::new(
                 lim,
                 off,
@@ -482,6 +527,7 @@ fn execute_parallel_agg(
         }
     }
 
+    let final_ns = elapsed(final_start);
     let elapsed_ms = (t_start.elapsed().as_nanos() as f64) / 1_000_000.0;
     let scanned = total_scanned.load(AtomicOrdering::Relaxed);
     let filtered = total_filtered.load(AtomicOrdering::Relaxed);
@@ -498,6 +544,32 @@ fn execute_parallel_agg(
         "HashAggregate"
     };
 
+    if let Some(trace) = trace {
+        trace.workers = workers;
+        if !final_ops.is_empty() {
+            trace.nodes.push(serde_json::json!({
+                "name":"Finalize", "detail":final_ops.join(" → "), "elapsed_ns":final_ns,
+                "timing":"wall", "depth":0, "input":agg_out_rows,
+                "output":cur_chunks.iter().map(DataChunk::len).sum::<usize>()
+            }));
+        }
+        trace.nodes.push(serde_json::json!({
+            "name":agg_label, "depth":trace.nodes.len(), "elapsed_ns":times[2], "timing":"cpu_sum",
+            "detail":format!("MorselParallel × {workers}, {} + Merge", agg_names.join(", ")),
+            "input":filtered, "output":agg_out_rows
+        }));
+        if let Some(ref pred) = spec.where_pred {
+            trace.nodes.push(serde_json::json!({
+                "name":"VectorizedFilter", "detail":format_bound_expr(pred), "depth":trace.nodes.len(),
+                "elapsed_ns":times[1], "timing":"cpu_sum", "input":scanned, "output":filtered
+            }));
+        }
+        trace.nodes.push(serde_json::json!({
+            "name":"ParquetScan", "depth":trace.nodes.len(), "elapsed_ns":times[0], "timing":"cpu_sum",
+            "detail":format!("{}, cols=[{}]", spec.table_name, cols_str.join(", ")),
+            "input":null, "output":scanned, "groups":coord.row_groups_total, "pruned":coord.row_groups_pruned
+        }));
+    }
     let mut explain = String::from("EXPLAIN ANALYZE\n");
     let _ = writeln!(
         explain,

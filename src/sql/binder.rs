@@ -418,7 +418,12 @@ fn bind_table_factor(factor: &TableFactor, catalog: &Catalog) -> Result<(Logical
 
             if *join_type == JoinType::Right {
                 // Normalize `A RIGHT JOIN B ON cond` -> `B LEFT JOIN A ON cond`.
-                // Logical output columns become `B ++ A`, and we preserve original table qualifiers.
+                // Bind ON in the executor's B ++ A order. The left table is
+                // null-extended when a row from the right table has no match.
+                let mut l_scope = l_scope;
+                for col in &mut l_scope.columns {
+                    col.nullable = true;
+                }
                 let swapped_scope = r_scope.merge(&l_scope);
                 let residual = match on {
                     Some(expr) => {
@@ -443,7 +448,30 @@ fn bind_table_factor(factor: &TableFactor, catalog: &Catalog) -> Result<(Logical
                     left: Box::new(r_plan),
                     right: Box::new(l_plan),
                 };
-                Ok((plan, swapped_scope))
+                // Restore the SQL-visible A ++ B order, including for subqueries
+                // and later joins. Use positional references even for duplicate names.
+                let (b, a) = swapped_scope.columns.split_at(r_scope.columns.len());
+                let exprs = a
+                    .iter()
+                    .chain(b)
+                    .map(|col| {
+                        (
+                            col.col_name.clone(),
+                            BoundExpr::ColumnRef {
+                                index: col.index,
+                                name: col.col_name.clone(),
+                                data_type: col.data_type.clone(),
+                            },
+                        )
+                    })
+                    .collect();
+                let output = l_scope.merge(&r_scope);
+                let projected = LogicalPlan::Projection {
+                    exprs,
+                    schema: output.to_schema(),
+                    input: Box::new(plan),
+                };
+                Ok((projected, output))
             } else {
                 let merged_scope = l_scope.merge(&r_scope);
                 let residual = match on {
@@ -475,6 +503,55 @@ fn bind_table_factor(factor: &TableFactor, catalog: &Catalog) -> Result<(Logical
     }
 }
 
+/// Resolve aliases and projected expressions before adding a hidden sort column.
+/// DISTINCT retains only the visible projection, so a hidden key cannot survive it.
+fn bind_order_keys(
+    stmt: &SelectStmt,
+    projections: &mut Vec<(String, BoundExpr)>,
+    columns: &mut Vec<ColumnDef>,
+    mut bind: impl FnMut(&Expr) -> Result<BoundExpr>,
+) -> Result<Vec<SortKey>> {
+    let visible_len = columns.len();
+    let mut keys = Vec::with_capacity(stmt.order_by.len());
+    for order in &stmt.order_by {
+        let alias = match &order.expr {
+            Expr::Ident(name) => columns[..visible_len]
+                .iter()
+                .position(|col| col.name.eq_ignore_ascii_case(name)),
+            _ => None,
+        };
+        let index = if let Some(index) = alias {
+            index
+        } else {
+            let bound = bind(&order.expr)?;
+            if let Some(index) = projections.iter().position(|(_, expr)| *expr == bound) {
+                index
+            } else if stmt.distinct {
+                return Err(EngineError::BindError(
+                    "SELECT DISTINCT requires ORDER BY expressions to appear in the select list"
+                        .to_string(),
+                ));
+            } else {
+                let index = projections.len();
+                let name = format!("__ord_{index}");
+                columns.push(ColumnDef::new(name.clone(), bound.data_type(), true));
+                projections.push((name, bound));
+                index
+            }
+        };
+        keys.push(SortKey {
+            expr: BoundExpr::ColumnRef {
+                index,
+                name: columns[index].name.clone(),
+                data_type: columns[index].data_type.clone(),
+            },
+            asc: order.asc,
+            nulls_first: order.nulls_first.unwrap_or(false),
+        });
+    }
+    Ok(keys)
+}
+
 fn bind_plain_pipeline(
     stmt: &SelectStmt,
     input: LogicalPlan,
@@ -482,13 +559,11 @@ fn bind_plain_pipeline(
 ) -> Result<LogicalPlan> {
     let mut projections: Vec<(String, BoundExpr)> = Vec::new();
     let mut out_cols: Vec<ColumnDef> = Vec::new();
-    let mut alias_map: Vec<(String, usize, LogicalType)> = Vec::new();
 
     for item in &stmt.projection {
         match item {
             SelectItem::Wildcard => {
                 for c in &scope.columns {
-                    let idx = projections.len();
                     projections.push((
                         c.col_name.clone(),
                         BoundExpr::ColumnRef {
@@ -502,7 +577,6 @@ fn bind_plain_pipeline(
                         c.data_type.clone(),
                         c.nullable,
                     ));
-                    alias_map.push((c.col_name.clone(), idx, c.data_type.clone()));
                 }
             }
             SelectItem::QualifiedWildcard(q) => {
@@ -520,7 +594,6 @@ fn bind_plain_pipeline(
                     )));
                 }
                 for c in matched {
-                    let idx = projections.len();
                     projections.push((
                         c.col_name.clone(),
                         BoundExpr::ColumnRef {
@@ -534,7 +607,6 @@ fn bind_plain_pipeline(
                         c.data_type.clone(),
                         c.nullable,
                     ));
-                    alias_map.push((c.col_name.clone(), idx, c.data_type.clone()));
                 }
             }
             SelectItem::Expr { expr, alias } => {
@@ -543,10 +615,8 @@ fn bind_plain_pipeline(
                     .clone()
                     .unwrap_or_else(|| default_expr_name(expr, projections.len()));
                 let ty = bound.data_type();
-                let idx = projections.len();
                 projections.push((name.clone(), bound));
-                out_cols.push(ColumnDef::new(name.clone(), ty.clone(), true));
-                alias_map.push((name, idx, ty));
+                out_cols.push(ColumnDef::new(name, ty, true));
             }
         }
     }
@@ -554,59 +624,10 @@ fn bind_plain_pipeline(
     let visible_len = projections.len();
     let visible_schema = Schema::new(out_cols.clone());
 
-    // Resolve ORDER BY: prefer SELECT aliases/output columns; allow hidden base columns if needed.
-    let mut order_keys = Vec::with_capacity(stmt.order_by.len());
-    let mut extended_cols = out_cols;
-    for ob in &stmt.order_by {
-        let bound_expr = if let Expr::Ident(name) = &ob.expr {
-            if let Some((_, idx, ty)) = alias_map
-                .iter()
-                .find(|(n, _, _)| n.eq_ignore_ascii_case(name))
-            {
-                BoundExpr::ColumnRef {
-                    index: *idx,
-                    name: name.clone(),
-                    data_type: ty.clone(),
-                }
-            } else {
-                // Hidden column from input scope
-                let base = bind_expr_simple(&ob.expr, scope)?;
-                let hidden_idx = projections.len();
-                let hidden_name = format!("__ord_{hidden_idx}");
-                let ty = base.data_type();
-                projections.push((hidden_name.clone(), base));
-                extended_cols.push(ColumnDef::new(hidden_name.clone(), ty.clone(), true));
-                BoundExpr::ColumnRef {
-                    index: hidden_idx,
-                    name: hidden_name,
-                    data_type: ty,
-                }
-            }
-        } else if let Ok(base) = bind_expr_simple(&ob.expr, scope) {
-            let hidden_idx = projections.len();
-            let hidden_name = format!("__ord_{hidden_idx}");
-            let ty = base.data_type();
-            projections.push((hidden_name.clone(), base));
-            extended_cols.push(ColumnDef::new(hidden_name.clone(), ty.clone(), true));
-            BoundExpr::ColumnRef {
-                index: hidden_idx,
-                name: hidden_name,
-                data_type: ty,
-            }
-        } else {
-            return Err(EngineError::BindError(
-                "cannot resolve ORDER BY expression".to_string(),
-            ));
-        };
-
-        order_keys.push(SortKey {
-            expr: bound_expr,
-            asc: ob.asc,
-            nulls_first: ob.nulls_first.unwrap_or(false),
-        });
-    }
-
-    let proj_schema = Schema::new(extended_cols);
+    let order_keys = bind_order_keys(stmt, &mut projections, &mut out_cols, |expr| {
+        bind_expr_simple(expr, scope)
+    })?;
+    let proj_schema = Schema::new(out_cols);
     let mut plan = LogicalPlan::Projection {
         exprs: projections,
         schema: proj_schema.clone(),
@@ -960,7 +981,6 @@ fn bind_aggregate_pipeline(
     // 2. Rewrite SELECT list over post-aggregate schema.
     let mut projections: Vec<(String, BoundExpr)> = Vec::new();
     let mut out_cols: Vec<ColumnDef> = Vec::new();
-    let mut alias_map: Vec<(String, BoundExpr)> = Vec::new();
 
     for item in &stmt.projection {
         match item {
@@ -970,7 +990,6 @@ fn bind_aggregate_pipeline(
                     .clone()
                     .unwrap_or_else(|| default_expr_name(expr, projections.len()));
                 let ty = bound.data_type();
-                alias_map.push((name.clone(), bound.clone()));
                 projections.push((name.clone(), bound));
                 out_cols.push(ColumnDef::new(name, ty, true));
             }
@@ -998,47 +1017,9 @@ fn bind_aggregate_pipeline(
     };
 
     // 4. Rewrite ORDER BY over SELECT aliases first, then post-aggregate schema.
-    let mut order_keys = Vec::with_capacity(stmt.order_by.len());
-    for ob in &stmt.order_by {
-        let proj_expr = if let Expr::Ident(name) = &ob.expr
-            && let Some((pos, _)) = projections
-                .iter()
-                .enumerate()
-                .find(|(_, (n, _))| n.eq_ignore_ascii_case(name))
-        {
-            BoundExpr::ColumnRef {
-                index: pos,
-                name: name.clone(),
-                data_type: out_cols[pos].data_type.clone(),
-            }
-        } else {
-            // Rewrite against post-agg schema, then append as a hidden projection column if needed.
-            let post = ctx.rewrite_post_agg(&ob.expr, num_groups)?;
-            if let Some((pos, _)) = projections.iter().enumerate().find(|(_, (_, e))| e == &post) {
-                BoundExpr::ColumnRef {
-                    index: pos,
-                    name: out_cols[pos].name.clone(),
-                    data_type: out_cols[pos].data_type.clone(),
-                }
-            } else {
-                let hidden_idx = projections.len();
-                let hidden_name = format!("__ord_{hidden_idx}");
-                let ty = post.data_type();
-                projections.push((hidden_name.clone(), post));
-                out_cols.push(ColumnDef::new(hidden_name.clone(), ty.clone(), true));
-                BoundExpr::ColumnRef {
-                    index: hidden_idx,
-                    name: hidden_name,
-                    data_type: ty,
-                }
-            }
-        };
-        order_keys.push(SortKey {
-            expr: proj_expr,
-            asc: ob.asc,
-            nulls_first: ob.nulls_first.unwrap_or(false),
-        });
-    }
+    let order_keys = bind_order_keys(stmt, &mut projections, &mut out_cols, |expr| {
+        ctx.rewrite_post_agg(expr, num_groups)
+    })?;
 
     // Build post-aggregate schema: [group_by_0..G, agg_0..A]
     let mut agg_cols = Vec::with_capacity(num_groups + ctx.aggs.len());

@@ -186,3 +186,29 @@ fn test_parallel_morsel_matches_single_thread_and_row_on_tpch_q1_q6() {
         "expected MorselParallel + RowGroup stats in:\n{exp_q6}"
     );
 }
+
+#[test]
+fn profile_reports_real_parquet_workers_and_fallback() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("lineitem.parquet");
+    write_multi_rg_lineitem(&path, 3, 500);
+    let mut engine = Engine::new();
+    engine.catalog_mut().register_file("t", &path).unwrap();
+    engine.set_threads(8);
+    let sql = "SELECT COUNT(*) AS n FROM t WHERE l_quantity > 0";
+    let trace = engine.query_json(sql, true).unwrap();
+    assert_eq!(trace["execution"], "parallel");
+    assert_eq!(trace["workers"], 3);
+    assert_eq!(trace["rows"], serde_json::json!([["1500"]]));
+    let nodes = trace["nodes"].as_array().unwrap();
+    assert_eq!(nodes.last().unwrap()["groups"], 3);
+    assert_eq!(nodes.last().unwrap()["output"], 1500);
+    assert!(nodes.iter().all(|n| n["elapsed_ns"].is_u64()));
+    assert_eq!(nodes[0]["output"], 1);
+    let single = engine.query_json(
+        "SELECT COUNT(*) AS n FROM t WHERE l_shipdate < DATE '1993-04-01'", true
+    ).unwrap();
+    assert_eq!(single["execution"], "vectorized");
+    assert_eq!(single["workers"], 1);
+    assert_eq!(single["nodes"].as_array().unwrap().last().unwrap()["pruned"], 2);
+}

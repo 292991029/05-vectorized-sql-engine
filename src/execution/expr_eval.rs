@@ -2,14 +2,25 @@ use crate::error::{EngineError, Result};
 use crate::sql::ast::{BinaryOp, UnaryOp};
 use crate::sql::binder::BoundExpr;
 use crate::types::{
-    ColumnVector, DataChunk, FlatData, LogicalType, ScalarValue, StringBuffer, ValidityMask,
-    date32_add_interval, date32_sub_interval, pow10_i128, rescale_decimal, rescale_decimal128,
+    ColumnVector, DataChunk, FlatData, LogicalType, ScalarValue, SelectionVector, StringBuffer,
+    ValidityMask, date32_add_interval, date32_sub_interval, pow10_i128, rescale_decimal,
+    rescale_decimal128,
 };
 use std::cmp::Ordering;
 
 /// Evaluates a bound expression over all logical rows of `chunk`, returning a `ColumnVector`
 /// aligned to `0..chunk.len()` (preserving `Constant` and zero-copy `ColumnRef` slices where possible).
 pub fn eval_expr(expr: &BoundExpr, chunk: &DataChunk) -> Result<ColumnVector> {
+    eval_selected(expr, chunk, chunk.selection())
+}
+
+fn eval_selected(
+    expr: &BoundExpr,
+    chunk: &DataChunk,
+    selection: Option<&SelectionVector>,
+) -> Result<ColumnVector> {
+    let len = selection.map_or(chunk.len(), SelectionVector::len);
+    let eval = |sub: &BoundExpr| eval_selected(sub, chunk, selection);
     match expr {
         BoundExpr::Literal(val) => Ok(ColumnVector::constant(val.clone())),
         BoundExpr::ColumnRef { index, .. } => {
@@ -19,7 +30,7 @@ pub fn eval_expr(expr: &BoundExpr, chunk: &DataChunk) -> Result<ColumnVector> {
                     chunk.columns.len()
                 ))
             })?;
-            Ok(match chunk.selection() {
+            Ok(match selection {
                 Some(sel) => col.slice_with_selection(sel),
                 None => col.clone(),
             })
@@ -29,8 +40,8 @@ pub fn eval_expr(expr: &BoundExpr, chunk: &DataChunk) -> Result<ColumnVector> {
             expr: inner,
             data_type,
         } => {
-            let v = eval_expr(inner, chunk)?;
-            eval_unary(*op, &v, data_type, chunk.len())
+            let v = eval(inner)?;
+            eval_unary(*op, &v, data_type, len)
         }
         BoundExpr::BinaryOp {
             left,
@@ -38,16 +49,15 @@ pub fn eval_expr(expr: &BoundExpr, chunk: &DataChunk) -> Result<ColumnVector> {
             right,
             data_type,
         } => {
-            let lv = eval_expr(left, chunk)?;
-            let rv = eval_expr(right, chunk)?;
-            eval_binary(&lv, *op, &rv, data_type, chunk.len())
+            let lv = eval(left)?;
+            let rv = eval(right)?;
+            eval_binary(&lv, *op, &rv, data_type, len)
         }
         BoundExpr::IsNull {
             expr: inner,
             negated,
         } => {
-            let v = eval_expr(inner, chunk)?;
-            let len = chunk.len();
+            let v = eval(inner)?;
             let mut out = Vec::with_capacity(len);
             for i in 0..len {
                 let is_null = v.value_at(i).is_null();
@@ -64,12 +74,8 @@ pub fn eval_expr(expr: &BoundExpr, chunk: &DataChunk) -> Result<ColumnVector> {
             list,
             negated,
         } => {
-            let x = eval_expr(inner, chunk)?;
-            let list_vals: Vec<ColumnVector> = list
-                .iter()
-                .map(|e| eval_expr(e, chunk))
-                .collect::<Result<Vec<_>>>()?;
-            let len = chunk.len();
+            let x = eval(inner)?;
+            let list_vals = list.iter().map(eval).collect::<Result<Vec<_>>>()?;
             let mut out = Vec::with_capacity(len);
             let mut validity = ValidityMask::all_valid();
             for row in 0..len {
@@ -113,9 +119,8 @@ pub fn eval_expr(expr: &BoundExpr, chunk: &DataChunk) -> Result<ColumnVector> {
             pattern,
             negated,
         } => {
-            let x = eval_expr(inner, chunk)?;
-            let p = eval_expr(pattern, chunk)?;
-            let len = chunk.len();
+            let x = eval(inner)?;
+            let p = eval(pattern)?;
             let mut out = Vec::with_capacity(len);
             let mut validity = ValidityMask::all_valid();
             for row in 0..len {
@@ -148,14 +153,13 @@ pub fn eval_expr(expr: &BoundExpr, chunk: &DataChunk) -> Result<ColumnVector> {
             expr: inner,
             target_type,
         } => {
-            let v = eval_expr(inner, chunk)?;
+            let v = eval(inner)?;
             if v.logical_type() == target_type {
                 return Ok(v);
             }
             if let ColumnVector::Constant { value, .. } = &v {
                 return Ok(ColumnVector::constant(value.cast_to(target_type)?));
             }
-            let len = chunk.len();
             let mut scalars = Vec::with_capacity(len);
             for row in 0..len {
                 scalars.push(v.value_at(row).cast_to(target_type)?);
@@ -167,37 +171,48 @@ pub fn eval_expr(expr: &BoundExpr, chunk: &DataChunk) -> Result<ColumnVector> {
             else_expr,
             data_type,
         } => {
-            let len = chunk.len();
-            let conds: Vec<ColumnVector> = when_then
-                .iter()
-                .map(|(w, _)| eval_expr(w, chunk))
-                .collect::<Result<Vec<_>>>()?;
-            let thens: Vec<ColumnVector> = when_then
-                .iter()
-                .map(|(_, t)| eval_expr(t, chunk))
-                .collect::<Result<Vec<_>>>()?;
-            let else_vec = match else_expr {
-                Some(e) => Some(eval_expr(e, chunk)?),
-                None => None,
+            // Track logical row positions for scattering results. Compose with any
+            // outer WHERE/CASE selection only when accessing the physical columns.
+            let eval_rows = |branch: &BoundExpr, rows: &[u32]| {
+                if rows.len() == len {
+                    return eval(branch);
+                }
+                let mut selected = SelectionVector::new(rows.to_vec());
+                if let Some(outer) = selection {
+                    selected = outer.compose(&selected);
+                }
+                eval_selected(branch, chunk, Some(&selected))
             };
-
-            let mut scalars = Vec::with_capacity(len);
-            for row in 0..len {
-                let mut chosen = ScalarValue::Null;
-                let mut matched = false;
-                for (cv, tv) in conds.iter().zip(thens.iter()) {
-                    if matches!(cv.value_at(row), ScalarValue::Boolean(true)) {
-                        chosen = tv.value_at(row).cast_to(data_type)?;
-                        matched = true;
-                        break;
+            let mut scalars = vec![ScalarValue::Null; len];
+            let mut write_rows = |branch: &BoundExpr, rows: &[u32]| -> Result<()> {
+                if !rows.is_empty() {
+                    let values = eval_rows(branch, rows)?;
+                    for (i, &row) in rows.iter().enumerate() {
+                        scalars[row as usize] = values.value_at(i).cast_to(data_type)?;
                     }
                 }
-                if !matched
-                    && let Some(ev) = &else_vec
-                {
-                    chosen = ev.value_at(row).cast_to(data_type)?;
+                Ok(())
+            };
+            let mut pending: Vec<u32> = (0..len as u32).collect();
+            for (condition, branch) in when_then {
+                if pending.is_empty() {
+                    break;
                 }
-                scalars.push(chosen);
+                let mask = eval_rows(condition, &pending)?;
+                let mut matched = Vec::new();
+                let mut rest = Vec::new();
+                for (i, row) in pending.into_iter().enumerate() {
+                    if matches!(mask.value_at(i), ScalarValue::Boolean(true)) {
+                        matched.push(row);
+                    } else {
+                        rest.push(row);
+                    }
+                }
+                write_rows(branch, &matched)?;
+                pending = rest;
+            }
+            if let Some(branch) = else_expr {
+                write_rows(branch, &pending)?;
             }
             scalars_to_vector(scalars, data_type)
         }

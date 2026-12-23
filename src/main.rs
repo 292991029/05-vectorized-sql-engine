@@ -1,4 +1,5 @@
-use std::io::{self, IsTerminal};
+use std::io::{self, BufRead, IsTerminal};
+use vec_sql::planner::optimizer::Passes;
 use std::path::Path;
 use vec_sql::cli::{OutputFormat, ReplConfig, execute_and_print, run_repl};
 use vec_sql::{Engine, ExecutionEngine};
@@ -8,6 +9,7 @@ fn main() {
     let mut engine = Engine::new();
     let mut cfg = ReplConfig::default();
     let mut query: Option<String> = None;
+    let mut json_profile = None;
     let mut i = 0usize;
 
     while i < args.len() {
@@ -88,6 +90,16 @@ fn main() {
             "--no-opt" => {
                 engine.set_optimize(false);
             }
+            "--passes" => {
+                i += 1;
+                let Some(passes) = args.get(i).and_then(|v| Passes::parse(v)) else {
+                    eprintln!("Error: --passes expects all, none or names from fold,predicate,projection,topn,join");
+                    std::process::exit(1);
+                };
+                engine.set_passes(passes);
+            }
+            "--json" => json_profile = Some(false),
+            "--profile-json" => json_profile = Some(true),
             "--timer" => {
                 cfg.timer = true;
             }
@@ -104,9 +116,12 @@ fn main() {
                        --register <name>=<path> Register a CSV or Parquet file (repeatable)\n\
                        --open <dir>             Register all CSV/Parquet files in directory\n\
                        --format <table|csv>     Output format (default: table)\n\
-                       --engine <vec|row>       Execution engine (vectorized or row)\n\
+                       --engine <vectorized|row> Execution engine (vectorized or row)\n\
                        --threads <n>            Worker threads for Morsel parallel scan (default: logical cores)\n\
                        --no-opt                 Disable RBO optimizer\n\
+                       --passes <list>          all, none or comma-separated fold,predicate,projection,topn,join\n\
+                       --json                   JSON results for -c SELECT or one SELECT per stdin line\n\
+                       --profile-json           Also include actual plan, operator metrics and workers\n\
                        --timer / --no-timer     Toggle query elapsed time output\n\
                        -h, --help               Show this help"
                 );
@@ -118,6 +133,36 @@ fn main() {
             }
         }
         i += 1;
+    }
+
+    if let Some(profile) = json_profile {
+        let mut failed = false;
+        let mut run = |sql: &str| {
+            match engine.query_json(sql.trim().trim_end_matches(';'), profile) {
+                Ok(output) => println!("{output}"),
+                Err(err) => {
+                    failed = true;
+                    println!("{}", serde_json::json!({"error":err.to_string()}));
+                }
+            }
+        };
+        if let Some(sql) = query {
+            run(&sql);
+        } else {
+            for line in io::stdin().lock().lines() {
+                let Ok(line) = line else {
+                    eprintln!("Error reading SQL input");
+                    std::process::exit(1);
+                };
+                if !line.trim().is_empty() {
+                    run(&line);
+                }
+            }
+        }
+        if failed {
+            std::process::exit(1);
+        }
+        return;
     }
 
     let stdout = io::stdout();

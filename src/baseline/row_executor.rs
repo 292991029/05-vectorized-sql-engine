@@ -1,9 +1,11 @@
-use crate::error::Result;
+use crate::error::{EngineError, Result};
 use crate::execution::expr_eval::{eval_binary_scalar, eval_unary_scalar, scalars_to_vector, sql_like_match};
 use crate::execution::hash::hash_scalar;
 use crate::execution::operators::hash_agg::{AggState, keys_equal_for_group};
 use crate::execution::operators::sort::compare_sort_keys;
 use crate::planner::logical_plan::LogicalPlan;
+use crate::planner::explain::format_bound_expr;
+use crate::profile::Profile;
 use crate::sql::ast::JoinType;
 use crate::sql::binder::{AggCall, AggFunc, BoundExpr, SortKey};
 use crate::sql::catalog::TableSource;
@@ -11,6 +13,8 @@ use crate::storage::{CsvBatchReader, ParquetBatchReader, Schema};
 use crate::types::{DataChunk, ScalarValue, VECTOR_SIZE};
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::sync::{Arc, atomic::{AtomicU64, Ordering as AtomicOrdering}};
+use std::time::Instant;
 
 /// Classic row-at-a-time Volcano iterator baseline (no SIMD, no SelectionVector, no batching).
 pub trait RowOperator: Send {
@@ -20,12 +24,37 @@ pub trait RowOperator: Send {
 }
 
 pub fn execute_row_plan(plan: &LogicalPlan) -> Result<(Schema, Vec<DataChunk>)> {
-    let mut root = build_row_operator(plan)?;
+    run_rows(plan, None)
+}
+
+pub(crate) fn run_rows(
+    plan: &LogicalPlan,
+    profile: Option<&mut Profile>,
+) -> Result<(Schema, Vec<DataChunk>)> {
+    let mut nodes = Vec::new();
+    let mut root = build_node(plan, profile.is_some().then_some(&mut nodes), 0)?;
     let schema = root.schema().clone();
     root.open()?;
     let mut rows = Vec::new();
     while let Some(row) = root.next_row()? {
         rows.push(row);
+    }
+    if let Some(trace) = profile {
+        // Preorder traversal. Direct children account for nested iterator time.
+        for (i, node) in nodes.iter().enumerate() {
+            let mut own = node.counters.ns.load(AtomicOrdering::Relaxed);
+            let mut input = None;
+            for child in nodes[i + 1..].iter().take_while(|c| c.depth > node.depth) {
+                if child.depth == node.depth + 1 {
+                    own = own.saturating_sub(child.counters.ns.load(AtomicOrdering::Relaxed));
+                    *input.get_or_insert(0_u64) += child.counters.rows.load(AtomicOrdering::Relaxed);
+                }
+            }
+            trace.nodes.push(serde_json::json!({
+                "depth":node.depth, "name":node.name, "detail":node.detail, "elapsed_ns":own,
+                "input":input, "output":node.counters.rows.load(AtomicOrdering::Relaxed)
+            }));
+        }
     }
 
     let mut chunks = Vec::new();
@@ -44,47 +73,117 @@ pub fn execute_row_plan(plan: &LogicalPlan) -> Result<(Schema, Vec<DataChunk>)> 
 }
 
 pub fn build_row_operator(plan: &LogicalPlan) -> Result<Box<dyn RowOperator>> {
-    match plan {
+    build_node(plan, None, 0)
+}
+
+#[derive(Default)]
+struct Counters {
+    ns: AtomicU64,
+    rows: AtomicU64,
+}
+
+struct RowNode {
+    depth: usize,
+    name: &'static str,
+    detail: String,
+    counters: Arc<Counters>,
+}
+
+struct TimedRow {
+    inner: Box<dyn RowOperator>,
+    counters: Arc<Counters>,
+}
+
+impl RowOperator for TimedRow {
+    fn schema(&self) -> &Schema { self.inner.schema() }
+
+    fn open(&mut self) -> Result<()> {
+        let start = Instant::now();
+        let result = self.inner.open();
+        self.counters.ns.fetch_add(start.elapsed().as_nanos() as u64, AtomicOrdering::Relaxed);
+        result
+    }
+
+    fn next_row(&mut self) -> Result<Option<Vec<ScalarValue>>> {
+        let start = Instant::now();
+        let result = self.inner.next_row()?;
+        self.counters.ns.fetch_add(start.elapsed().as_nanos() as u64, AtomicOrdering::Relaxed);
+        if result.is_some() {
+            self.counters.rows.fetch_add(1, AtomicOrdering::Relaxed);
+        }
+        Ok(result)
+    }
+}
+
+fn build_node(
+    plan: &LogicalPlan,
+    mut trace: Option<&mut Vec<RowNode>>,
+    depth: usize,
+) -> Result<Box<dyn RowOperator>> {
+    let counters = trace.as_deref_mut().map(|nodes| {
+        let (name, detail) = match plan {
+            LogicalPlan::Scan { table_name, schema, .. } => (
+                "RowScan", format!("{table_name}, cols=[{}]",
+                    schema.columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(", "))
+            ),
+            LogicalPlan::Filter { predicate, .. } => ("RowFilter", format_bound_expr(predicate)),
+            LogicalPlan::Projection { exprs, .. } => ("RowProject", format!("cols={}", exprs.len())),
+            LogicalPlan::Aggregate { group_by, aggs, .. } =>
+                ("RowAggregate", format!("group_by={}, aggs={}", group_by.len(), aggs.len())),
+            LogicalPlan::Join { join_type, on, .. } =>
+                ("RowHashJoin", format!("{join_type:?}, keys={}, build=Right", on.len())),
+            LogicalPlan::Sort { order_by, .. } => ("RowSort", format!("keys={}", order_by.len())),
+            LogicalPlan::Limit { limit, offset, .. } =>
+                ("RowLimit", format!("limit={limit:?}, offset={offset}")),
+            LogicalPlan::TopN { limit, offset, .. } =>
+                ("RowSort + RowLimit", format!("limit={limit}, offset={offset}")),
+        };
+        let counters = Arc::new(Counters::default());
+        nodes.push(RowNode { depth, name, detail, counters: counters.clone() });
+        counters
+    });
+    let mut child = |p: &LogicalPlan| build_node(p, trace.as_deref_mut(), depth + 1);
+    let inner: Box<dyn RowOperator> = match plan {
         LogicalPlan::Scan {
             source,
             projection,
             schema,
             ..
-        } => Ok(Box::new(RowScan {
+        } => Box::new(RowScan {
             source: source.clone(),
             projection: projection.clone(),
             schema: schema.clone(),
             reader: None,
             buf: None,
             pos: 0,
-        })),
-        LogicalPlan::Filter { predicate, input } => Ok(Box::new(RowFilter {
+        }),
+        LogicalPlan::Filter { predicate, input } => Box::new(RowFilter {
             predicate: predicate.clone(),
-            child: build_row_operator(input)?,
-        })),
+            child: child(input)?,
+        }),
         LogicalPlan::Projection {
             exprs,
             schema,
             input,
-        } => Ok(Box::new(RowProject {
+        } => Box::new(RowProject {
             exprs: exprs.iter().map(|(_, e)| e.clone()).collect(),
             schema: schema.clone(),
-            child: build_row_operator(input)?,
-        })),
+            child: child(input)?,
+        }),
         LogicalPlan::Aggregate {
             group_by,
             aggs,
             schema,
             input,
-        } => Ok(Box::new(RowAggregate {
+        } => Box::new(RowAggregate {
             group_by: group_by.clone(),
             aggs: aggs.clone(),
             schema: schema.clone(),
-            child: build_row_operator(input)?,
+            child: child(input)?,
             results: Vec::new(),
             idx: 0,
             done: false,
-        })),
+        }),
         LogicalPlan::Join {
             join_type,
             on,
@@ -93,62 +192,71 @@ pub fn build_row_operator(plan: &LogicalPlan) -> Result<Box<dyn RowOperator>> {
             left,
             right,
             ..
-        } => Ok(Box::new(RowHashJoin {
+        } => Box::new(RowHashJoin {
             join_type: *join_type,
             on: on.clone(),
             residual: residual.clone(),
             schema: schema.clone(),
-            left: build_row_operator(left)?,
-            right: build_row_operator(right)?,
+            left: child(left)?,
+            right: child(right)?,
             built: false,
             right_rows: Vec::new(),
             right_index: HashMap::new(),
             cur_left: None,
             pending: Vec::new(),
             pending_idx: 0,
-        })),
-        LogicalPlan::Sort { order_by, input } => Ok(Box::new(RowSort {
+        }),
+        LogicalPlan::Sort { order_by, input } => Box::new(RowSort {
             order_by: order_by.clone(),
-            child: build_row_operator(input)?,
+            child: child(input)?,
             results: Vec::new(),
             idx: 0,
             done: false,
-        })),
+        }),
         LogicalPlan::TopN {
             order_by,
             limit,
             offset,
             input,
-        } => Ok(Box::new(RowLimit {
+        } => Box::new(RowLimit {
             limit: Some(*limit),
             offset: *offset,
             skipped: 0,
             emitted: 0,
             child: Box::new(RowSort {
                 order_by: order_by.clone(),
-                child: build_row_operator(input)?,
+                child: child(input)?,
                 results: Vec::new(),
                 idx: 0,
                 done: false,
             }),
-        })),
+        }),
         LogicalPlan::Limit {
             limit,
             offset,
             input,
-        } => Ok(Box::new(RowLimit {
+        } => Box::new(RowLimit {
             limit: *limit,
             offset: *offset,
             skipped: 0,
             emitted: 0,
-            child: build_row_operator(input)?,
-        })),
+            child: child(input)?,
+        }),
+    };
+    match counters {
+        Some(counters) => Ok(Box::new(TimedRow { inner, counters })),
+        None => Ok(inner),
     }
 }
 
 pub fn eval_row_expr(expr: &BoundExpr, row: &[ScalarValue]) -> Result<ScalarValue> {
     match expr {
-        BoundExpr::ColumnRef { index, .. } => Ok(row[*index].clone()),
+        BoundExpr::ColumnRef { index, .. } => row.get(*index).cloned().ok_or_else(|| {
+            EngineError::ExecutionError(format!(
+                "column index {index} out of range (row has {} cols)",
+                row.len()
+            ))
+        }),
         BoundExpr::Literal(v) => Ok(v.clone()),
         BoundExpr::UnaryOp { op, expr, .. } => {
             let v = eval_row_expr(expr, row)?;

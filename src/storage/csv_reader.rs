@@ -11,6 +11,24 @@ use std::path::{Path, PathBuf};
 const CSV_BUF_CAPACITY: usize = 4 * 1024 * 1024;
 const INFER_SAMPLE_ROWS: usize = 1000;
 
+/// Whole and fractional widths may reach their maxima on different rows.
+#[derive(Clone, Default)]
+struct DecimalWidths {
+    whole: usize,
+    scale: usize,
+    required_scale: usize,
+}
+
+impl DecimalWidths {
+    fn observe(&mut self, text: &str) {
+        let text = text.trim_start_matches(['-', '+']);
+        let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
+        self.whole = self.whole.max(whole.trim_start_matches('0').len());
+        self.scale = self.scale.max(fraction.len());
+        self.required_scale = self.required_scale.max(fraction.trim_end_matches('0').len());
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CsvTableSource {
     pub path: PathBuf,
@@ -41,6 +59,7 @@ impl CsvTableSource {
         let headers = parse_csv_fields(&line_buf, delimiter)?;
         let num_cols = headers.len();
         let mut inferred: Vec<Option<LogicalType>> = vec![None; num_cols];
+        let mut widths = vec![DecimalWidths::default(); num_cols];
         let mut sample_rows: u64 = 0;
         let mut sample_bytes: u64 = 0;
 
@@ -57,12 +76,79 @@ impl CsvTableSource {
                     continue;
                 }
                 let cell_ty = infer_cell_type(trimmed);
+                if matches!(cell_ty, LogicalType::Int64 | LogicalType::Decimal64 { .. }) {
+                    widths[i].observe(trimmed);
+                }
                 inferred[i] = Some(match &inferred[i] {
                     None => cell_ty,
                     Some(prev) => widen_inferred_type(prev, &cell_ty),
                 });
             }
             sample_rows += 1;
+        }
+
+        // Arithmetic and even LIMIT depend on the scale before execution begins.
+        // Continue from the sample boundary only for files with decimal columns.
+        let mut decimals: Vec<_> = inferred
+            .iter()
+            .enumerate()
+            .filter_map(|(i, ty)| matches!(ty, Some(LogicalType::Decimal64 { .. })).then_some(i))
+            .collect();
+        if !decimals.is_empty() {
+            while read_csv_record(&mut reader, &mut line_buf)? != 0 {
+                let fields = parse_csv_fields(&line_buf, delimiter)?;
+                let mut idx = 0;
+                while idx < decimals.len() {
+                    let i = decimals[idx];
+                    if let Some(field) = fields.get(i) {
+                        let text = field.trim();
+                        if !text.is_empty() {
+                            let cell_ty = infer_cell_type(text);
+                            match cell_ty {
+                                LogicalType::Int64 | LogicalType::Decimal64 { .. } => {
+                                    widths[i].observe(text);
+                                }
+                                _ if is_decimal_shaped(text) => {
+                                    parse_decimal_str(text).map_err(|e| {
+                                        EngineError::StorageError(format!(
+                                            "CSV '{}' col '{}': {e}",
+                                            path.display(),
+                                            headers[i]
+                                        ))
+                                    })?;
+                                }
+                                other => {
+                                    inferred[i] = Some(match &inferred[i] {
+                                        Some(prev) => widen_inferred_type(prev, &other),
+                                        None => other,
+                                    });
+                                    decimals.swap_remove(idx);
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    idx += 1;
+                }
+                if decimals.is_empty() {
+                    break;
+                }
+            }
+            for i in decimals {
+                let width = &widths[i];
+                if width.whole + width.required_scale > 18 {
+                    return Err(EngineError::StorageError(format!(
+                        "CSV '{}' col '{}': decimal overflow, need {} whole and {} fractional digits",
+                        path.display(), headers[i], width.whole, width.required_scale
+                    )));
+                }
+                // Preserve the largest declared scale unless dropping trailing
+                // zeros is necessary to fit all whole digits in Decimal64.
+                if let Some(LogicalType::Decimal64 { precision, scale }) = &mut inferred[i] {
+                    *scale = width.scale.min(18 - width.whole) as u8;
+                    *precision = (*precision).max(width.whole as u8 + *scale);
+                }
+            }
         }
 
         let columns = headers
@@ -273,6 +359,13 @@ impl ColBuilder {
                     m.set_null(row_idx);
                 } else {
                     let (raw, _prec, fs) = parse_decimal_str(s)?;
+                    // Reject a stale or manually supplied schema rather than
+                    // silently rounding input that changed after registration.
+                    if fs > *target_scale && raw % 10_i64.pow(u32::from(fs - *target_scale)) != 0 {
+                        return Err(EngineError::StorageError(format!(
+                            "decimal '{s}' would lose precision at scale {target_scale}"
+                        )));
+                    }
                     let scaled = rescale_decimal(raw, fs, *target_scale)?;
                     v.push(scaled);
                 }
@@ -458,6 +551,28 @@ pub fn parse_csv_fields(line: &str, delimiter: u8) -> Result<Vec<String>> {
     }
 
     Ok(fields)
+}
+
+fn is_decimal_shaped(s: &str) -> bool {
+    let rest = s.strip_prefix(['-', '+']).unwrap_or(s);
+    if rest.is_empty() {
+        return false;
+    }
+    let mut dots = 0usize;
+    let mut digits = 0usize;
+    for b in rest.bytes() {
+        if b.is_ascii_digit() {
+            digits += 1;
+        } else if b == b'.' {
+            dots += 1;
+            if dots > 1 {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    digits > 0
 }
 
 fn infer_cell_type(s: &str) -> LogicalType {

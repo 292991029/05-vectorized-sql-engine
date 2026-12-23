@@ -3,15 +3,17 @@ pub mod cli;
 pub mod error;
 pub mod execution;
 pub mod planner;
+mod profile;
 pub mod sql;
 pub mod storage;
 pub mod types;
 
-use baseline::execute_row_plan;
+use baseline::row_executor::run_rows;
+use planner::optimizer::Passes;
+use profile::Profile;
 pub use error::{EngineError, Result, Span, format_error_with_sql};
 use planner::{
     PhysicalPlanner, format_logical_plan, format_physical_explain_analyze, format_physical_plan,
-    optimize,
 };
 use sql::{Catalog, ExplainMode, Statement, bind_select, parse_sql};
 use std::time::Instant;
@@ -40,7 +42,7 @@ pub enum QueryResult {
 pub struct Engine {
     catalog: Catalog,
     engine_mode: ExecutionEngine,
-    disable_optimizer: bool,
+    passes: Passes,
     threads: usize,
 }
 
@@ -52,7 +54,7 @@ impl Default for Engine {
         Self {
             catalog: Catalog::new(),
             engine_mode: ExecutionEngine::Vectorized,
-            disable_optimizer: false,
+            passes: Passes::ALL,
             threads: default_threads,
         }
     }
@@ -80,7 +82,11 @@ impl Engine {
     }
 
     pub fn set_optimize(&mut self, enabled: bool) {
-        self.disable_optimizer = !enabled;
+        self.passes = if enabled { Passes::ALL } else { Passes::NONE };
+    }
+
+    pub fn set_passes(&mut self, passes: Passes) {
+        self.passes = passes;
     }
 
     pub fn threads(&self) -> usize {
@@ -92,22 +98,27 @@ impl Engine {
     }
 
     pub fn execute_sql(&mut self, sql_text: &str) -> Result<QueryResult> {
+        self.execute_inner(sql_text, None)
+    }
+
+    fn execute_inner(&self, sql_text: &str, mut profile: Option<&mut Profile>) -> Result<QueryResult> {
         let t0 = Instant::now();
         let stmt = parse_sql(sql_text)?;
 
         match stmt {
             Statement::Select(select) => {
-                let mut logical = bind_select(&select, &self.catalog)?;
-                if !self.disable_optimizer {
-                    logical = optimize(logical);
+                let logical = self.passes.apply(bind_select(&select, &self.catalog)?);
+                if let Some(trace) = profile.as_deref_mut() {
+                    trace.logical = format_logical_plan(&logical);
                 }
                 match self.engine_mode {
                     ExecutionEngine::Vectorized => {
                         if self.threads > 1
                             && let Some((schema, chunks, _explain)) =
-                                execution::pipeline::execute_parallel_parquet_pipeline(
+                                execution::pipeline::scheduler::run_parallel(
                                     &logical,
                                     self.threads,
+                                    profile.as_deref_mut(),
                                 )?
                         {
                             return Ok(QueryResult::Rows {
@@ -123,6 +134,9 @@ impl Engine {
                         while let Some(chunk) = root.next_chunk()? {
                             chunks.push(chunk);
                         }
+                        if let Some(trace) = profile {
+                            trace.collect_vector(root.as_ref(), 0);
+                        }
                         Ok(QueryResult::Rows {
                             schema,
                             chunks,
@@ -130,7 +144,7 @@ impl Engine {
                         })
                     }
                     ExecutionEngine::Row => {
-                        let (schema, chunks) = execute_row_plan(&logical)?;
+                        let (schema, chunks) = run_rows(&logical, profile)?;
                         Ok(QueryResult::Rows {
                             schema,
                             chunks,
@@ -140,10 +154,10 @@ impl Engine {
                 }
             }
             Statement::Explain { mode, stmt } => {
-                let mut logical = bind_select(&stmt, &self.catalog)?;
-                if !self.disable_optimizer {
-                    logical = optimize(logical);
+                if profile.is_some() {
+                    return Err(EngineError::BindError("profiling requires SELECT".into()));
                 }
+                let logical = self.passes.apply(bind_select(&stmt, &self.catalog)?);
                 match mode {
                     ExplainMode::Logical => Ok(QueryResult::Explain(format_logical_plan(&logical))),
                     ExplainMode::Physical => {

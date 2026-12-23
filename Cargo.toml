@@ -5,6 +5,7 @@ edition = "2024"
 description = "DuckDB-style vectorized columnar OLAP SQL query engine"
 
 [dependencies]
+serde_json = "1"
 thiserror = "2"
 parquet = { version = "60", default-features = false, features = ["snap"] }
 
