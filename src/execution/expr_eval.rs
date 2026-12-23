@@ -339,6 +339,85 @@ fn eval_binary(
         ));
     }
 
+    // Fast path for flat/dictionary `Decimal64` ± Constant(`Decimal64`) on matching scale (zero boxing!)
+    if matches!(op, BinaryOp::Add | BinaryOp::Sub)
+        && let LogicalType::Decimal64 { scale: ts, .. } = out_type
+    {
+        if let (Some((vals, sel, ls)), ColumnVector::Constant { value: ScalarValue::Decimal64 { value: c, scale: cs, .. }, .. }) = (as_all_valid_dec64(lv), rv)
+            && ls == *cs
+            && ls == *ts
+        {
+            let mut out = Vec::with_capacity(len);
+            if op == BinaryOp::Add {
+                match sel {
+                    Some(s) => out.extend(s.iter().take(len).map(|&idx| vals[idx as usize] + *c)),
+                    None => out.extend(vals[..len].iter().map(|&x| x + *c)),
+                }
+            } else {
+                match sel {
+                    Some(s) => out.extend(s.iter().take(len).map(|&idx| vals[idx as usize] - *c)),
+                    None => out.extend(vals[..len].iter().map(|&x| x - *c)),
+                }
+            }
+            return Ok(ColumnVector::flat(out_type.clone(), FlatData::Decimal64(out), ValidityMask::all_valid()));
+        }
+        if let (ColumnVector::Constant { value: ScalarValue::Decimal64 { value: c, scale: cs, .. }, .. }, Some((vals, sel, rs))) = (lv, as_all_valid_dec64(rv))
+            && rs == *cs
+            && rs == *ts
+        {
+            let mut out = Vec::with_capacity(len);
+            if op == BinaryOp::Add {
+                match sel {
+                    Some(s) => out.extend(s.iter().take(len).map(|&idx| *c + vals[idx as usize])),
+                    None => out.extend(vals[..len].iter().map(|&x| *c + x)),
+                }
+            } else {
+                match sel {
+                    Some(s) => out.extend(s.iter().take(len).map(|&idx| *c - vals[idx as usize])),
+                    None => out.extend(vals[..len].iter().map(|&x| *c - x)),
+                }
+            }
+            return Ok(ColumnVector::flat(out_type.clone(), FlatData::Decimal64(out), ValidityMask::all_valid()));
+        }
+    }
+
+    // Fast path for flat/dictionary `Decimal64 * Decimal64 -> Decimal128` (zero boxing!)
+    if op == BinaryOp::Mul
+        && let LogicalType::Decimal128 { scale: ts, .. } = out_type
+        && let (Some((lvals, lsel, ls)), Some((rvals, rsel, rs))) =
+            (as_all_valid_dec64(lv), as_all_valid_dec64(rv))
+        && ls.saturating_add(rs) == *ts
+    {
+        let mut out = Vec::with_capacity(len);
+        match (lsel, rsel) {
+            (None, None) => {
+                for (&a, &b) in lvals[..len].iter().zip(rvals[..len].iter()) {
+                    out.push(i128::from(a) * i128::from(b));
+                }
+            }
+            (Some(ls_idx), None) => {
+                for (&li, &b) in ls_idx.iter().take(len).zip(rvals[..len].iter()) {
+                    out.push(i128::from(lvals[li as usize]) * i128::from(b));
+                }
+            }
+            (None, Some(rs_idx)) => {
+                for (&a, &ri) in lvals[..len].iter().zip(rs_idx.iter().take(len)) {
+                    out.push(i128::from(a) * i128::from(rvals[ri as usize]));
+                }
+            }
+            (Some(ls_idx), Some(rs_idx)) => {
+                for (&li, &ri) in ls_idx.iter().take(len).zip(rs_idx.iter().take(len)) {
+                    out.push(i128::from(lvals[li as usize]) * i128::from(rvals[ri as usize]));
+                }
+            }
+        }
+        return Ok(ColumnVector::flat(
+            out_type.clone(),
+            FlatData::Decimal128(out),
+            ValidityMask::all_valid(),
+        ));
+    }
+
     let mut scalars = Vec::with_capacity(len);
     for row in 0..len {
         let l = lv.value_at(row);
@@ -346,6 +425,30 @@ fn eval_binary(
         scalars.push(eval_binary_scalar(&l, op, &r, out_type)?);
     }
     scalars_to_vector(scalars, out_type)
+}
+
+#[inline]
+fn as_all_valid_dec64(v: &ColumnVector) -> Option<(&[i64], Option<&[u32]>, u8)> {
+    match v {
+        ColumnVector::Flat {
+            logical_type: LogicalType::Decimal64 { scale, .. },
+            data: FlatData::Decimal64(vals),
+            validity,
+        } if validity.is_all_valid() => Some((vals, None, *scale)),
+        ColumnVector::Dictionary {
+            logical_type: LogicalType::Decimal64 { scale, .. },
+            child,
+            selection,
+        } => match child.as_ref() {
+            ColumnVector::Flat {
+                data: FlatData::Decimal64(vals),
+                validity,
+                ..
+            } if validity.is_all_valid() => Some((vals, Some(selection.as_slice()), *scale)),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 pub fn eval_binary_scalar(

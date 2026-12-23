@@ -55,6 +55,35 @@ impl ParquetTableSource {
     ) -> Result<ParquetBatchReader> {
         ParquetBatchReader::new(self, projection, filters)
     }
+
+    /// Evaluates RowGroup Min/Max pruning once and returns `(active_rg_indices, total, pruned)`.
+    pub fn plan_row_groups(&self, filters: &[TableFilter]) -> Result<(Vec<usize>, u64, u64)> {
+        let file = File::open(&self.path)?;
+        let reader = SerializedFileReader::new(file).map_err(|e| {
+            EngineError::StorageError(format!("parquet open '{}': {e}", self.path.display()))
+        })?;
+        let total = reader.num_row_groups();
+        let mut active = Vec::with_capacity(total);
+        let mut pruned = 0_u64;
+        for rg_idx in 0..total {
+            let rg_meta = reader.metadata().row_group(rg_idx);
+            if should_prune_row_group_with(rg_meta, filters) {
+                pruned += 1;
+            } else if rg_meta.num_rows() > 0 {
+                active.push(rg_idx);
+            }
+        }
+        Ok((active, total as u64, pruned))
+    }
+
+    /// Creates a reader restricted to an explicit list of RowGroup indices (used by Morsel workers).
+    pub fn scan_row_groups(
+        &self,
+        projection: Option<Vec<usize>>,
+        row_groups: Vec<usize>,
+    ) -> Result<ParquetBatchReader> {
+        ParquetBatchReader::new_with_row_groups(self, projection, row_groups)
+    }
 }
 
 pub struct ParquetBatchReader {
@@ -62,6 +91,7 @@ pub struct ParquetBatchReader {
     projected_indices: Vec<usize>,
     projected_schema: Schema,
     filters: Vec<TableFilter>,
+    explicit_rgs: Option<Vec<usize>>,
     next_rg: usize,
     total_rgs: usize,
     active_readers: Vec<ColumnReader>,
@@ -90,6 +120,35 @@ impl ParquetBatchReader {
             projected_indices,
             projected_schema,
             filters,
+            explicit_rgs: None,
+            next_rg: 0,
+            total_rgs,
+            active_readers: Vec::new(),
+            active_max_defs: Vec::new(),
+            rg_rows_remaining: 0,
+            row_groups_total: total_rgs as u64,
+            row_groups_pruned: 0,
+        })
+    }
+
+    pub fn new_with_row_groups(
+        source: &ParquetTableSource,
+        projection: Option<Vec<usize>>,
+        row_groups: Vec<usize>,
+    ) -> Result<Self> {
+        let projected_indices = projection.unwrap_or_else(|| (0..source.schema.len()).collect());
+        let projected_schema = source.schema.project(&projected_indices)?;
+        let file = File::open(&source.path)?;
+        let reader = SerializedFileReader::new(file).map_err(|e| {
+            EngineError::StorageError(format!("parquet open '{}': {e}", source.path.display()))
+        })?;
+        let total_rgs = row_groups.len();
+        Ok(Self {
+            reader,
+            projected_indices,
+            projected_schema,
+            filters: Vec::new(),
+            explicit_rgs: Some(row_groups),
             next_rg: 0,
             total_rgs,
             active_readers: Vec::new(),
@@ -147,11 +206,14 @@ impl ParquetBatchReader {
 
     fn advance_row_group(&mut self) -> Result<bool> {
         while self.next_rg < self.total_rgs {
-            let rg_idx = self.next_rg;
+            let rg_idx = match &self.explicit_rgs {
+                Some(list) => list[self.next_rg],
+                None => self.next_rg,
+            };
             self.next_rg += 1;
 
             let rg_meta = self.reader.metadata().row_group(rg_idx);
-            if self.should_prune_row_group(rg_meta) {
+            if self.explicit_rgs.is_none() && self.should_prune_row_group(rg_meta) {
                 self.row_groups_pruned += 1;
                 continue;
             }
@@ -190,29 +252,33 @@ impl ParquetBatchReader {
     }
 
     fn should_prune_row_group(&self, rg_meta: &RowGroupMetaData) -> bool {
-        let num_rows = rg_meta.num_rows().max(0) as u64;
-        for filter in &self.filters {
-            if filter.col_idx >= rg_meta.num_columns() {
-                continue;
-            }
-            let chunk_meta = rg_meta.column(filter.col_idx);
-            let col_descr = chunk_meta.column_descr();
-            let Ok(col_type) = parquet_to_logical_type(col_descr) else {
-                continue;
-            };
-            let Some(stats) = chunk_meta.statistics() else {
-                continue;
-            };
-            let null_count = stats.null_count_opt();
-            let (min_val, max_val) = extract_min_max(stats, &col_type);
-            if evaluate_min_max(filter, min_val.as_ref(), max_val.as_ref(), null_count, num_rows)
-                == RowGroupPruningDecision::AllSkip
-            {
-                return true;
-            }
-        }
-        false
+        should_prune_row_group_with(rg_meta, &self.filters)
     }
+}
+
+fn should_prune_row_group_with(rg_meta: &RowGroupMetaData, filters: &[TableFilter]) -> bool {
+    let num_rows = rg_meta.num_rows().max(0) as u64;
+    for filter in filters {
+        if filter.col_idx >= rg_meta.num_columns() {
+            continue;
+        }
+        let chunk_meta = rg_meta.column(filter.col_idx);
+        let col_descr = chunk_meta.column_descr();
+        let Ok(col_type) = parquet_to_logical_type(col_descr) else {
+            continue;
+        };
+        let Some(stats) = chunk_meta.statistics() else {
+            continue;
+        };
+        let null_count = stats.null_count_opt();
+        let (min_val, max_val) = extract_min_max(stats, &col_type);
+        if evaluate_min_max(filter, min_val.as_ref(), max_val.as_ref(), null_count, num_rows)
+            == RowGroupPruningDecision::AllSkip
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn parquet_to_logical_type(desc: &ColumnDescriptor) -> Result<LogicalType> {

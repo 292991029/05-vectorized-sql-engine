@@ -223,6 +223,119 @@ impl AggState {
         }
     }
 
+    pub fn merge(&mut self, other: &AggState) -> Result<()> {
+        match (self, other) {
+            (AggState::Count(a), AggState::Count(b)) => *a += *b,
+            (
+                AggState::SumI64 {
+                    sum: sa,
+                    has_val: ha,
+                },
+                AggState::SumI64 {
+                    sum: sb,
+                    has_val: hb,
+                },
+            ) => {
+                if *hb {
+                    *sa += *sb;
+                    *ha = true;
+                }
+            }
+            (
+                AggState::SumF64 {
+                    sum: sa,
+                    has_val: ha,
+                },
+                AggState::SumF64 {
+                    sum: sb,
+                    has_val: hb,
+                },
+            ) => {
+                if *hb {
+                    *sa += *sb;
+                    *ha = true;
+                }
+            }
+            (
+                AggState::SumDec128 {
+                    sum: sa,
+                    has_val: ha,
+                    scale: sca,
+                },
+                AggState::SumDec128 {
+                    sum: sb,
+                    has_val: hb,
+                    scale: scb,
+                },
+            ) => {
+                if *hb {
+                    let b = rescale_decimal128(*sb, *scb, *sca)?;
+                    *sa = sa.checked_add(b).ok_or_else(|| {
+                        EngineError::ExecutionError("SUM decimal128 merge overflow".to_string())
+                    })?;
+                    *ha = true;
+                }
+            }
+            (
+                AggState::AvgI128 {
+                    sum: sa,
+                    count: ca,
+                    scale: sca,
+                },
+                AggState::AvgI128 {
+                    sum: sb,
+                    count: cb,
+                    scale: scb,
+                },
+            ) => {
+                if *cb > 0 {
+                    let b = rescale_decimal128(*sb, *scb, *sca)?;
+                    *sa = sa.checked_add(b).ok_or_else(|| {
+                        EngineError::ExecutionError("AVG decimal128 merge overflow".to_string())
+                    })?;
+                    *ca += *cb;
+                }
+            }
+            (
+                AggState::AvgF64 {
+                    sum: sa,
+                    count: ca,
+                },
+                AggState::AvgF64 {
+                    sum: sb,
+                    count: cb,
+                },
+            ) => {
+                *sa += *sb;
+                *ca += *cb;
+            }
+            (AggState::Min(a), AggState::Min(Some(bv))) => match a {
+                None => *a = Some(bv.clone()),
+                Some(av) => {
+                    if bv.partial_cmp_values(av)? == Some(Ordering::Less) {
+                        *a = Some(bv.clone());
+                    }
+                }
+            },
+            (AggState::Min(_), AggState::Min(None)) => {}
+            (AggState::Max(a), AggState::Max(Some(bv))) => match a {
+                None => *a = Some(bv.clone()),
+                Some(av) => {
+                    if bv.partial_cmp_values(av)? == Some(Ordering::Greater) {
+                        *a = Some(bv.clone());
+                    }
+                }
+            },
+            (AggState::Max(_), AggState::Max(None)) => {}
+            _ => {
+                return Err(EngineError::ExecutionError(
+                    "incompatible aggregate states in merge".to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn finalize(&self, return_type: &LogicalType) -> Result<ScalarValue> {
         match self {
             AggState::Count(c) => Ok(ScalarValue::Int64(*c)),
@@ -315,29 +428,13 @@ impl VectorizedHashAggregate {
 
     fn compute_all(&mut self) -> Result<()> {
         if self.group_by.is_empty() {
-            // Fast path: GlobalAggregate (no hash table!)
+            // Fast path: GlobalAggregate (no hash table + unboxed flat loops!)
             let mut states: Vec<AggState> = self.aggs.iter().map(AggState::init).collect();
             while let Some(chunk) = self.child.next_chunk()? {
                 let t0 = Instant::now();
                 let len = chunk.len();
                 self.metrics.rows_in += len as u64;
-                let arg_vecs: Vec<Option<ColumnVector>> = self
-                    .aggs
-                    .iter()
-                    .map(|a| a.arg.as_ref().map(|e| eval_expr(e, &chunk)).transpose())
-                    .collect::<Result<Vec<_>>>()?;
-
-                for (ai, state) in states.iter_mut().enumerate() {
-                    if self.aggs[ai].func == AggFunc::CountStar {
-                        if let AggState::Count(c) = state {
-                            *c += len as i64;
-                        }
-                    } else if let Some(ref vec) = arg_vecs[ai] {
-                        for row in 0..len {
-                            state.update(&vec.value_at(row))?;
-                        }
-                    }
-                }
+                crate::execution::pipeline::update_global_states(&mut states, &self.aggs, &chunk)?;
                 self.metrics.elapsed_ns += t0.elapsed().as_nanos() as u64;
             }
 

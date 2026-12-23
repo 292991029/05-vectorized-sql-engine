@@ -40,7 +40,7 @@ pub fn run_repl<R: BufRead, W: Write>(
         )?;
         writeln!(
             output,
-            "Type SQL ending with ';' or meta-commands (.register, .open, .tables, .schema, .engine, .timer, .explain, .exit)."
+            "Type SQL ending with ';' or meta-commands (.register, .open, .tables, .schema, .engine, .threads, .timer, .explain, .exit)."
         )?;
     }
 
@@ -183,6 +183,19 @@ fn handle_meta_command<W: Write>(
                 }
             } else {
                 writeln!(output, "engine: {:?}", engine.engine_mode())?;
+            }
+        }
+        ".threads" => {
+            if let Some(&arg) = parts.get(1) {
+                match arg.parse::<usize>() {
+                    Ok(n) if n >= 1 => {
+                        engine.set_threads(n);
+                        writeln!(output, "threads: {n}")?;
+                    }
+                    _ => writeln!(output, "Usage: .threads <n> (n >= 1)")?,
+                }
+            } else {
+                writeln!(output, "threads: {}", engine.threads())?;
             }
         }
         ".timer" => {

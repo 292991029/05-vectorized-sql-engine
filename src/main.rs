@@ -75,6 +75,16 @@ fn main() {
                     }
                 }
             }
+            "--threads" => {
+                i += 1;
+                match args.get(i).and_then(|s| s.parse::<usize>().ok()) {
+                    Some(n) if n >= 1 => engine.set_threads(n),
+                    _ => {
+                        eprintln!("Error: --threads expects a positive integer");
+                        std::process::exit(1);
+                    }
+                }
+            }
             "--no-opt" => {
                 engine.set_optimize(false);
             }
@@ -95,6 +105,7 @@ fn main() {
                        --open <dir>             Register all CSV/Parquet files in directory\n\
                        --format <table|csv>     Output format (default: table)\n\
                        --engine <vec|row>       Execution engine (vectorized or row)\n\
+                       --threads <n>            Worker threads for Morsel parallel scan (default: logical cores)\n\
                        --no-opt                 Disable RBO optimizer\n\
                        --timer / --no-timer     Toggle query elapsed time output\n\
                        -h, --help               Show this help"

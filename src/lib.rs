@@ -36,11 +36,26 @@ pub enum QueryResult {
 }
 
 /// Top-level embedded SQL engine facade.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Engine {
     catalog: Catalog,
     engine_mode: ExecutionEngine,
     disable_optimizer: bool,
+    threads: usize,
+}
+
+impl Default for Engine {
+    fn default() -> Self {
+        let default_threads = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1);
+        Self {
+            catalog: Catalog::new(),
+            engine_mode: ExecutionEngine::Vectorized,
+            disable_optimizer: false,
+            threads: default_threads,
+        }
+    }
 }
 
 impl Engine {
@@ -68,6 +83,14 @@ impl Engine {
         self.disable_optimizer = !enabled;
     }
 
+    pub fn threads(&self) -> usize {
+        self.threads
+    }
+
+    pub fn set_threads(&mut self, threads: usize) {
+        self.threads = threads.max(1);
+    }
+
     pub fn execute_sql(&mut self, sql_text: &str) -> Result<QueryResult> {
         let t0 = Instant::now();
         let stmt = parse_sql(sql_text)?;
@@ -80,6 +103,19 @@ impl Engine {
                 }
                 match self.engine_mode {
                     ExecutionEngine::Vectorized => {
+                        if self.threads > 1
+                            && let Some((schema, chunks, _explain)) =
+                                execution::pipeline::execute_parallel_parquet_pipeline(
+                                    &logical,
+                                    self.threads,
+                                )?
+                        {
+                            return Ok(QueryResult::Rows {
+                                schema,
+                                chunks,
+                                elapsed_ns: t0.elapsed().as_nanos() as u64,
+                            });
+                        }
                         let mut root = PhysicalPlanner::plan(&logical)?;
                         let schema = root.schema().clone();
                         root.open()?;
@@ -115,6 +151,16 @@ impl Engine {
                         Ok(QueryResult::Explain(format_physical_plan(root.as_ref())))
                     }
                     ExplainMode::Analyze => {
+                        if self.engine_mode == ExecutionEngine::Vectorized
+                            && self.threads > 1
+                            && let Some((_schema, _chunks, explain)) =
+                                execution::pipeline::execute_parallel_parquet_pipeline(
+                                    &logical,
+                                    self.threads,
+                                )?
+                        {
+                            return Ok(QueryResult::Explain(explain));
+                        }
                         let mut root = PhysicalPlanner::plan(&logical)?;
                         root.open()?;
                         while root.next_chunk()?.is_some() {}
