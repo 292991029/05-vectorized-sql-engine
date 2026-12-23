@@ -71,8 +71,9 @@
 
 ## 3. 建议推进节奏（2~3 周）
 
-| 迭代 | 重点任务 | 完成标志 |
+| 迭代 | 重点任务 | 状态与结果 |
 | :--- | :--- | :--- |
-| **Iteration 1（3~4 天）** | P0 显式 CSV Schema + 差分生成器加入 `Decimal`/日期/重名列 + `flate2-rust_backend` | 大 CSV 零二扫；双库差分新增标度与日期随机用例全绿 |
-| **Iteration 2（5~7 天）** | P1 分组 `HashAggregate` 去装箱 + `samply` 火焰图 + 并行 `HashJoin` Probe | 高基数 Q1/Q3 耗时显著下降，给出优化前后火焰图与 P50 数据 |
-| **Iteration 3（5~7 天）** | P2 真实 TPC-H SF1（DuckDB `dbgen`）Q1/Q3/Q6 同场压测（含扩展曲线与内存）+ 选做 `GermanString` / CTE | 更新 `benchmarks/results.md` 与 `README.md`，用全实测数据替代外推基线 |
+| **Milestone 5A（已完成）** | 16B `GermanString` + 去装箱 `ColumnStore`/`HashAgg`/`HashJoin` + 并行 `HashJoin` Probe + 大 CSV 并行聚合 + 显式 CSV Schema 注册 | ✅ 已提交 `da35abd`（55/55 Rust 测试，6/6 Lab 单测，0 警告） |
+| **Milestone 5B（已完成）** | `WITH` CTE + `COALESCE`/`ROUND`/`SUBSTRING`/`LOWER`/`UPPER`/`EXTRACT` + `COUNT(DISTINCT)` + 窗口函数（`ROW_NUMBER`/`RANK`/`DENSE_RANK`/`SUM`/`COUNT` OVER）+ 14 类差分扩展 | ✅ 已提交 `483555c`（59/59 Rust 测试，6/6 Lab 单测，576/576 DuckDB+SQLite 差分零失败） |
+| **Milestone 5C（已完成）** | TPC-H SF1 量级（6M `lineitem` / 1.5M `orders` / 150k `customer`）同场对比 DuckDB 2.0.1（P50/P95、1T→24T、Peak RSS、结果校验） | ✅ 已更新 `benchmarks/results.md` 与 `speedup_chart.svg`：Q6 24T **25.87 ms** vs DuckDB **24.27 ms**（RSS 仅 38%），Q1/Q3 分别 `3.67×` / `2.07×`（RSS 38%/48%） |
+| **待选外部项** | `samply` Windows ETW 火焰图（本地未安装）；`parquet` `flate2-rust_backend`/`lz4`（需联网拉取 crates.io）；Q1 `Decimal128` 向量化聚合特化与 Q3 Build 端并行化 | ⏸ 待环境支持或下一阶段推进 |

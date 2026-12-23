@@ -6,7 +6,7 @@
 
 双击 [SQL优化实验室.html](./SQL优化实验室.html)，即可离线对照同一条 SQL 的逐行、向量化和并行执行计划。先在「按区域汇总折扣」里切换谓词下推，观察扫描输出从 120,000 行降到 25,000 行，再展开算子查看过滤条件与实际耗时。切换到「结果行」可核对 DuckDB 给出的参考值。
 
-随附快照包含 **3 个样例、44 组真实执行配置**。另有 72 条固定种子 SQL，分别在四种引擎配置下与 DuckDB 和 SQLite 比较，共 576 次对照，未发现差异。页面只切换已有测量值。重跑以下命令可生成新的快照，详细口径和失败复现方法见 [实验室说明](./lab/README.md)。
+随附快照包含 **3 个样例、44 组真实执行配置**。差分套件已扩展至 **14 类 SQL**（涵盖 `RIGHT JOIN`、`WITH` CTE、标量函数、`COUNT(DISTINCT)`、窗口函数、重名列与闰年日期边界），在 3 组固定种子 × 24 条 SQL × 4 种引擎配置下与 **DuckDB 2.0.1** 和 **SQLite 3.50.4** 完成 **576 次自动对照，0 次失败**。页面只切换已有测量值。重跑以下命令可生成新的快照，详细口径和失败复现方法见 [实验室说明](./lab/README.md)。
 
 ```powershell
 python lab/run.py
@@ -26,19 +26,17 @@ python lab/replay.py lab/examples/reference-drift.json --fresh-oracle
 
 ---
 
-## 核心性能成绩（6,000,000 行 × 20 列 Snappy Parquet）
+## 核心性能成绩（TPC-H SF1 量级同场对比 `DuckDB 2.0.1`）
 
-在 **TPC-H SF1 量级（6,000,000 行 × 20 列，60 RowGroups，578.44 MB）** 上执行范围过滤 + `Decimal128` 聚合查询（详见 [benchmarks/results.md](./benchmarks/results.md)）：
+在 **6M `lineitem` / 1.5M `orders` / 150k `customer` Snappy Parquet**（49 RowGroups，全量扫描 0 裁剪，详见 [benchmarks/results.md](./benchmarks/results.md)）上实测 P50（5 次计时，结果与 DuckDB 全部 `exact / 1e-9` 一致）：
 
-| 执行配置 | 耗时 (ms) | 相对逐行加速比 |
-| :--- | ---: | ---: |
-| **Row Volcano (`--no-opt`)** | **3,981.19** | `1.0×` |
-| **Vectorized (`--no-opt`, 1T)** | **1,881.56** | **`2.1×`** |
-| **SQLite3（内存 500k 实测 19.14ms，线性外推 6M\*）** | **~229.74** | `~17.3×` |
-| **Vectorized (+ 全量 RBO + AVX2 SIMD, 1T)** | **37.17** | **`107.1×`** |
-| **Vectorized (+ 全量 RBO + AVX2 + Morsel 并行, 24T)** | **12.78** | **`311.5×`** |
+| 查询 | `vec-sql` Row | `vec-sql` 1T | `vec-sql` 24T | `DuckDB 2.0.1` 1T | `DuckDB 2.0.1` 24T | 24T 差距 | 24T Peak RSS (`vec` vs `DuckDB`) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Q6**（过滤 + `Decimal` 聚合） | 1,091.33 ms | 116.56 ms | **25.87 ms** | 94.14 ms | 24.27 ms | **`1.07×`** | **56.3** vs 149.0 MB (`38%`) |
+| **Q1**（分组 `Decimal128` 聚合） | 1,468.79 ms | 1,076.44 ms | **156.58 ms** | 174.82 ms | 42.70 ms | `3.67×` | **67.6** vs 179.4 MB (`38%`) |
+| **Q3**（三表 Join + Top-10） | — | 431.90 ms | **143.56 ms** | 185.89 ms | 69.21 ms | `2.07×` | **104.6** vs 216.8 MB (`48%`) |
 
-> `VectorizedFilter` 在引入 AVX2 SIMD 与无装箱 `SelectionVector` 后，过滤 **300,000 行** 仅耗时 **`0.89ms`**（对比优化前 Phase 3 处理 150,000 行的 `20.52ms`，单算子提速 **`~46×`**）。
+> 另有 Phase 4 宽表裁剪基准（6M × 20 列，60 RowGroups 裁剪 57 个）：Row Volcano **`3,981.19 ms`** → Vectorized 1T **`37.17 ms`** → Morsel 并行 24T **`12.78 ms`（`311.5×`）**。
 
 ---
 
@@ -97,16 +95,19 @@ TopN [limit=10, keys=2]   time=0.03ms  in=93  out=10
 1. **DuckDB 风格列式内存底座（`src/types/`）**：
    - `VECTOR_SIZE = 2048`（单列 8B 定长批 16KB，驻留 L1d Cache）。
    - 三态 `ColumnVector`（`Flat` / `Constant` / `Dictionary`）+ `ValidityMask`（`AllValid` 零分配快路径）+ `SelectionVector`（自动复合展平，零拷贝过滤）。
+   - **16B `GermanString`**（`≤ 12B` 内联存储 + 4B 前缀，短字符串零 Arena 访问）与去装箱 `ColumnStore`（分组 `HashAggregate` / `HashJoin` 构建端消除 `Vec<ScalarValue>` 装箱）。
    - 原生 `Decimal64` / `Decimal128` 防溢出定点数与 Howard Hinnant 纯整数 `Date32` + 日历感知 `Interval`（`1996-02-29 + 1 YEAR = 1997-02-28`）。
 2. **低层 Parquet v60 直解与零拷贝 CSV（`src/storage/`）**：
    - `parquet = { version = "60", default-features = false, features = ["snap"] }` 直接通过 `ColumnReader` 解码进自研 `ColumnVector`，支持 RowGroup Min/Max 三态统计裁剪。
-   - 4MB 缓冲 CSV Scanner 支持 `\n`/`\r\n` 和 RFC-4180 引号转义。前 1,000 行用于推断列类型。若样本含 Decimal64 列，注册表或直接打开文件时会继续读取余下记录，在执行查询前确定全列的小数位数。无此类列的文件仍只采样。
-3. **Stable Rust AVX2 SIMD 运行时分发（`src/execution/simd/`）**：
+   - 4MB 缓冲 CSV Scanner 支持 `\n`/`\r\n`、RFC-4180 引号转义、**`>= 4MB` 并行聚合分片扫描**以及 **`--register-schema <name>=<path>@<col:type,...>` / REPL `.register ... --schema`** 显式类型注册（跳过推断与二扫）。
+3. **Stable Rust AVX2 SIMD 与 Morsel-Driven 并行（`src/execution/`）**：
    - 基于 `std::arch::x86_64` 与 `is_x86_feature_detected!("avx2")` 缓存分发，无须 Nightly `std::simd`。
-   - `unsafe` 严格隔离在 `src/execution/simd/` 内，全部配有 `// SAFETY:` 论证及标量等价对拍单测（覆盖 `NaN`、`-0.0`、`MIN/MAX` 与 16 种非对齐长度）。
-4. **工程质量底线**：
+   - 并行调度覆盖 **Parquet 多 RowGroup 聚合、大 CSV 字节块聚合、以及无锁 `HashJoin` Probe**（支持嵌套 Build 端如 TPC-H Q3）。
+   - `unsafe` 严格隔离在 `src/execution/simd/` 内（9 处），全部配有 `// SAFETY:` 论证及标量等价对拍单测。
+4. **OLAP SQL 扩展与工程质量底线**：
+   - 支持 **`WITH` CTE**（含链式引用）、常用标量函数（`COALESCE` / `ROUND` / `SUBSTRING` / `LOWER` / `UPPER` / `EXTRACT`）、**`COUNT(DISTINCT ...)`**、基础窗口函数（`ROW_NUMBER` / `RANK` / `DENSE_RANK` / `SUM` / `COUNT` `OVER`）。
    - 非测试 `src/` 代码 **`0` 处 `.unwrap()` / `.expect()`**；
-   - `RUSTFLAGS='-D warnings'` 零警告通过全部 **50 个 Rust 测试**，涵盖单元测试、TPC-H Q1·Q3·Q6、优化器、多线程一致性、[查询回归](./tests/query_regressions.rs)及[实验室输出](./tests/lab_profile.rs)。实验室另有 6 个 Python 测试。
+   - `RUSTFLAGS='-D warnings'` 零警告通过全部 **59 个 Rust 测试**、**6 个 Python 实验室单测**与 **576 次 DuckDB 2.0.1 + SQLite 3.50.4 双参考库差分对照**。
 
 ---
 
