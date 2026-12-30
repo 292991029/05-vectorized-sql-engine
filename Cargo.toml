@@ -2,6 +2,7 @@
 name = "vec-sql"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
 description = "DuckDB-style vectorized columnar OLAP SQL query engine"
 
 [dependencies]
